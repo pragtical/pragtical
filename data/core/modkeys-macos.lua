@@ -9,10 +9,8 @@ modkeys.map = {
   ["right shift"]    = "shift",
   ["left option"]    = "option",
   ["right option"]   = "option",
-  ["left alt"]       = "alt",
-  ["right alt"]      = "altgr",
 }
 
-modkeys.keys = { "ctrl", "alt", "option", "altgr", "shift", "cmd" }
+modkeys.keys = { "ctrl", "option", "shift", "cmd" }
 
 return modkeys

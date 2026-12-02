@@ -143,13 +143,16 @@ end
 
 ---Adds bindings by appending commands to already registered shortcut or by
 ---replacing currently assigned commands if overwrite is specified.
+---On macOS, Alt is an alias for Option. Plugin loading also translates Ctrl
+---to Command unless Command is explicitly present.
 ---@param map keymap.map
 ---@param overwrite? boolean
 function keymap.add(map, overwrite)
+  local convert_ctrl = macos and get_current_require_path():match("^plugins%.")
   remove_duplicates(map)
   for stroke, commands in pairs(map) do
     if macos then
-      if not stroke:match("%f[%a]cmd%f[%A]") then
+      if convert_ctrl and not stroke:match("%f[%a]cmd%f[%A]") then
         stroke = stroke:gsub("%f[%a]ctrl%f[%A]", "cmd")
       end
       stroke = stroke:gsub("%f[%a]alt%f[%A]", "option")
