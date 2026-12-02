@@ -87,6 +87,16 @@ void system_push_event(const SDL_Event *event) {
   if (!system_event_is_handled(event->type))
     return;
 
+#ifdef SDL_PLATFORM_MACOS
+  /* Cocoa reports every held modifier when any modifier changes. SDL marks
+   * the already-held ones as repeats. Forwarding them as fresh presses
+   * overwrites the shortcut being recorded when the user releases a key
+   * on the settings ui keybindings section. */
+  if (event->type == SDL_EVENT_KEY_DOWN && event->key.repeat &&
+      event->key.scancode >= SDL_SCANCODE_LCTRL && event->key.scancode <= SDL_SCANCODE_RGUI)
+    return;
+#endif
+
   /* Coalesce consecutive mouse-motion events for the same window */
   if (event->type == SDL_EVENT_MOUSE_MOTION) {
     for (int i = system_event_queue_count - 1; i >= 0; i--) {
