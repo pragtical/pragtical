@@ -8,13 +8,13 @@
 static RenWindow *persistant_window = NULL;
 
 static void init_window_icon(SDL_Window *window) {
-#if !defined(_WIN32) && !defined(__APPLE__)
+#if !defined(_WIN32) && !defined(MACOS_USE_BUNDLE)
   #include "../resources/icons/icon.inl"
-  (void) icon_rgba_len; /* unused */
-  SDL_PixelFormat format = SDL_GetPixelFormatForMasks(32, 0x000000ff, 0x0000ff00, 0x00ff0000, 0xff000000);
-  SDL_Surface *surf = SDL_CreateSurfaceFrom(64, 64, format, icon_rgba, 64 * 4);
-  SDL_SetWindowIcon(window, surf);
-  SDL_DestroySurface(surf);
+  SDL_Surface *surf = SDL_LoadPNG_IO(SDL_IOFromConstMem(icon_png, icon_png_len), true);
+  if (surf) {
+    SDL_SetWindowIcon(window, surf);
+    SDL_DestroySurface(surf);
+  }
 #endif
 }
 

@@ -283,7 +283,7 @@ if not get_option('source-only')
     )
 
     if get_option('wrap_mode') != 'forcefallback'
-        sdl_dep = dependency('sdl3')
+        sdl_dep = dependency('sdl3', version: '>=3.4.0')
     else
         cmake = import('cmake')
 
