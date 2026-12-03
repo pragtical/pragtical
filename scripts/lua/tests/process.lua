@@ -40,6 +40,30 @@ test.describe("process", function()
     test.not_ok(proc:running())
   end)
 
+  test.test("reads all remaining stdout and stderr through the stream wrappers", function()
+    local command = PLATFORM == "Windows"
+      and "echo header&echo body&(echo diagnostic)>&2"
+      or "printf 'header\\nbody\\n'; printf 'diagnostic\\n' >&2"
+    local newline = PLATFORM == "Windows" and "\r\n" or "\n"
+    local proc = assert(process.start(shell_command(command)))
+    test.equal(proc:wait(process.WAIT_INFINITE, 0.01), 0)
+
+    test.equal(proc.stdout:read("L"), "header" .. newline)
+    test.equal(proc.stdout:read("all"), "body" .. newline)
+    test.equal(proc.stderr:read("*a"), "diagnostic" .. newline)
+    test.is_nil(proc.stdout:read("all"))
+  end)
+
+  test.test("returns the final line when stdout ends without a newline", function()
+    local command = PLATFORM == "Windows"
+      and "<nul set /p =tail&exit /b 0"
+      or "printf tail"
+    local proc = assert(process.start(shell_command(command)))
+    test.equal(proc:wait(process.WAIT_INFINITE, 0.01), 0)
+    test.equal(proc.stdout:read("line"), "tail")
+    test.is_nil(proc.stdout:read("line"))
+  end)
+
   test.test("supports stdin pipes and environment overrides", function()
     local command = PLATFORM == "Windows"
       and "set /p INPUT=& echo %PRAGTICAL_PROCESS_TEST_ENV%:!INPUT!"

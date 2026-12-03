@@ -43,33 +43,28 @@ function process.stream:read(bytes, options)
   if type(bytes) == 'string' then bytes = bytes:gsub("^%*", "") end
   options = options or {}
   local start = system.get_time()
-  local target = 0
-  if bytes == "line" or bytes == "l" or bytes == "L" then
-    if #self.buf > 0 then
-      for i,v in ipairs(self.buf) do
-        local s = v:find("\n")
-        if s then
-          target = target + s
-          break
-        elseif i < #self.buf then
-          target = target + #v
-        else
-          target = 1024*1024*1024*1024
-        end
+  local read_line = bytes == "line" or bytes == "l" or bytes == "L"
+  local target
+  if read_line then
+    local offset = 0
+    for _, chunk in ipairs(self.buf) do
+      local newline = chunk:find("\n", 1, true)
+      if newline then
+        target = offset + newline
+        break
       end
-    else
-      target = 1024*1024*1024*1024
+      offset = offset + #chunk
     end
-  elseif bytes == "all" or bytes == "a" then
-    target = 1024*1024*1024*1024
   elseif type(bytes) == "number" then
     target = bytes
-  else
+  elseif bytes ~= "all" and bytes ~= "a" then
     error("'" .. bytes .. "' is an unsupported read option for this stream")
   end
 
-  while self.len < target do
-    local chunk, err, errcode = self.process.process:read(self.fd, math.max(target - self.len, 0))
+  while not target or self.len < target do
+    -- Native reads return only the available bytes. Keep the request valid on 32-bit builds.
+    local size = math.min((target or math.huge) - self.len, 0x7fffffff)
+    local chunk, err, errcode = self.process.process:read(self.fd, size)
     if not chunk then
       if err then return nil, err, errcode end
       break
@@ -77,7 +72,7 @@ function process.stream:read(bytes, options)
     if #chunk > 0 then
       table.insert(self.buf, chunk)
       self.len = self.len + #chunk
-      if bytes == "line" or bytes == "l" or bytes == "L" then
+      if read_line then
         local s = chunk:find("\n")
         if s then target = self.len - #chunk + s end
       end
@@ -92,9 +87,13 @@ function process.stream:read(bytes, options)
   end
   if #self.buf == 0 then return nil end
   local str = table.concat(self.buf)
-  self.len = math.max(self.len - target, 0)
-  self.buf = self.len > 0 and { str:sub(target + 1) } or {}
-  return str:sub(1, target + ((bytes == "line" or bytes == "l") and str:byte(target) == 10 and -1 or 0))
+  local count = math.min(target or self.len, self.len)
+  self.len = self.len - count
+  self.buf = self.len > 0 and { str:sub(count + 1) } or {}
+  if read_line and bytes ~= "L" and str:byte(count) == 10 then
+    count = count - 1
+  end
+  return str:sub(1, count)
 end
 
 
