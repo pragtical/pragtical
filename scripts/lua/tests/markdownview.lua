@@ -90,6 +90,7 @@ end
 
 test.describe("markdownview", function()
   test.before_each(function(context)
+    context.cwd = system.getcwd()
     temp_root = USERDIR
       .. PATHSEP .. "markdownview-tests-"
       .. system.get_process_id() .. "-"
@@ -109,6 +110,7 @@ test.describe("markdownview", function()
 
   test.after_each(function(context)
     close_test_views_and_docs(context)
+    system.chdir(context.cwd)
     if PLATFORM ~= "Windows" then
       if context.temp_root and system.get_file_info(context.temp_root) then
         local ok, err = remove_test_path(context.temp_root)
