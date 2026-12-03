@@ -46,6 +46,7 @@ settings.sections = {}
 settings.plugin_sections = {}
 settings.config = {}
 settings.default_keybindings = {}
+local default_keybinding_order = {}
 
 ---Enumeration for the different types of settings.
 ---@type table<string, integer>
@@ -1450,7 +1451,35 @@ local function save_settings()
   return false
 end
 
----Apply a keybinding and optionally save it.
+---Compare shortcuts independently of modifier order and macOS Alt spelling.
+---@param binding string
+---@return string
+local function keybinding_id(binding)
+  if PLATFORM == "Mac OS X" then
+    binding = binding:gsub("%f[%a]alt%f[%A]", "option")
+  end
+  local keys = {}
+  for key in binding:gmatch("[^+]+") do keys[#keys + 1] = key end
+  table.sort(keys)
+  return table.concat(keys, "+")
+end
+
+---Put a restored default before the lower-priority defaults still present.
+---@param cmd string
+---@param binding string
+local function restore_keybinding_order(cmd, binding)
+  local order = default_keybinding_order[binding]
+  if not order or not order[cmd] then return end
+  local commands = keymap.map[binding]
+  table.remove(commands, 1) -- keymap.add prepends the new command.
+  local index = 1
+  while commands[index] and (not order[commands[index]] or order[commands[index]] < order[cmd]) do
+    index = index + 1
+  end
+  table.insert(commands, index, cmd)
+end
+
+---Apply keybinding changes without reordering shortcuts that were retained.
 ---@param cmd string
 ---@param bindings? table<integer, string>
 ---@param skip_save? boolean
@@ -1460,9 +1489,20 @@ local function apply_keybinding(cmd, bindings, skip_save)
   local row_value = nil
   local changed = false
 
+  local requested, retained = {}, {}
+  for _, binding in ipairs(bindings) do
+    if not binding:match("%+$") and binding ~= "" and binding ~= "none" then
+      requested[keybinding_id(binding)] = true
+    end
+  end
   local original_bindings = { keymap.get_binding(cmd) }
   for _, binding in ipairs(original_bindings) do
-    keymap.unbind(binding, cmd)
+    local id = keybinding_id(binding)
+    if requested[id] then
+      retained[id] = true
+    else
+      keymap.unbind(binding, cmd)
+    end
   end
 
   if #bindings > 0 then
@@ -1478,7 +1518,13 @@ local function apply_keybinding(cmd, bindings, skip_save)
     local shortcuts = ""
     for _, binding in ipairs(bindings) do
       if not binding:match("%+$") and binding ~= "" and binding ~= "none" then
-        keymap.add({[binding] = cmd})
+        local id = keybinding_id(binding)
+        if not retained[id] then
+          keymap.add({[binding] = cmd})
+          local registered = keymap.get_bindings(cmd)
+          restore_keybinding_order(cmd, registered[#registered])
+          retained[id] = true
+        end
         shortcuts = shortcuts .. binding .. "\n"
         if not skip_save then
           if not settings.config.custom_keybindings then
@@ -1705,6 +1751,11 @@ end
 
 ---Called at core first run to store the default keybindings.
 local function store_default_keybindings()
+  for binding, commands in pairs(keymap.map) do
+    local order = {}
+    for index, cmd in ipairs(commands) do order[cmd] = index end
+    default_keybinding_order[binding] = order
+  end
   for name, _ in pairs(command.map) do
     local keys = { keymap.get_binding(name) }
     if #keys > 0 then
@@ -2996,8 +3047,6 @@ end
 --------------------------------------------------------------------------------
 local core_run = core.run
 function core.run()
-  store_default_keybindings()
-
   -- load plugins disabled by default and enabled by user
   if settings.config.enabled_plugins then
     for name, _ in pairs(settings.config.enabled_plugins) do
@@ -3006,6 +3055,8 @@ function core.run()
       end
     end
   end
+
+  store_default_keybindings()
 
   -- append all settings defined in the plugins spec
   scan_plugins_spec()
