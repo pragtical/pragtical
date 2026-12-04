@@ -75,6 +75,43 @@ test.describe("render cache", function()
     test.equal(pixels(window), before)
   end)
 
+  test.test("keeps large pixel updates cached across clipping and canvas changes", function()
+    local window = renwindow.create("Large pixel updates", 360, 240)
+    local image = string.rep(string.char(220, 40, 50, 255), 360 * 240)
+    local source = canvas.new(20, 20, red)
+    local clip_width, visible = 360, true
+    local function scene()
+      if visible then
+        renderer.set_clip_rect(0, 0, clip_width, 240)
+        renderer.draw_pixels(image, 0, 0, 360, 240)
+      end
+      renderer.set_clip_rect(0, 0, 360, 240)
+      renderer.draw_canvas(source, 10, 10)
+    end
+    frame(window, scene); frame(window, scene)
+    local before = pixels(window)
+    renderer.show_debug(true)
+    frame(window, scene)
+    test.equal(pixels(window), before, "unchanged image should remain cached")
+    renderer.show_debug(false)
+
+    for phase = 1, 4 do
+      if phase == 1 then
+        image = image:sub(1, -5) .. string.char(30, 210, 70, 255)
+      elseif phase == 2 then
+        clip_width = 181
+      elseif phase == 3 then
+        source:draw_rect(0, 0, 20, 20, green, true)
+      else
+        visible = false
+      end
+      frame(window, scene)
+      local reference = renwindow.create("Large pixel reference", 360, 240)
+      frame(reference, scene)
+      test.equal(pixels(window), pixels(reference), "incorrect image transition " .. phase)
+    end
+  end)
+
   test.test("ignores transparent fills while retaining transparent replacement", function()
     local window = renwindow.create("Transparent damage", 120, 80)
     local color = {200, 0, 0, 0}

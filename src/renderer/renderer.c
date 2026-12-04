@@ -70,6 +70,7 @@ static const char *const get_ft_error(FT_Error err) {
 // the parameters passed into freetype's scanline converter
 typedef struct {
   SDL_Surface *surface;
+  const SDL_PixelFormatDetails *pixel_format;
   SDL_Rect clip;
   RenColor color;
   RenPolySpanFn span_fn;
@@ -2353,6 +2354,18 @@ typedef struct {
   void *glyph_userdata;
 } DrawGlyphContext;
 
+/* Blend pairs of byte channels in independent 16-bit lanes. Bias 1 gives
+ * SDL's floor rounding; bias 129 preserves opaque glyphs' original rounding. */
+static inline uint32_t blend_pixel(uint32_t src, uint32_t dst, unsigned alpha, uint32_t bias) {
+  const uint32_t mask = 0x00ff00ff;
+  unsigned inverse = 255 - alpha;
+  uint32_t v02 = (src & mask) * alpha + (dst & mask) * inverse + bias;
+  uint32_t v13 = ((src >> 8) & mask) * alpha + ((dst >> 8) & mask) * inverse + bias;
+  v02 += (v02 >> 8) & mask;
+  v13 += (v13 >> 8) & mask;
+  return ((v02 >> 8) & mask) | (v13 & 0xff00ff00);
+}
+
 static void draw_glyph_bitmap(DrawGlyphContext *ctx, RenFont **fonts, RenFont *font, SDL_Surface *font_surface, GlyphMetric *metric, double draw_x, double y, double y_offset, bool draw_missing) {
   unsigned int r, g, b;
   int start_x = floor(draw_x) + metric->bitmap_left;
@@ -2450,6 +2463,15 @@ static void draw_glyph_bitmap(DrawGlyphContext *ctx, RenFont **fonts, RenFont *f
           destination_pixel++;
           continue;
         }
+        if (ctx->color.a == 255 && surface_format->bytes_per_pixel == 4 &&
+            SDL_PIXELLAYOUT(ctx->surface->format) == SDL_PACKEDLAYOUT_8888) {
+          uint32_t dst = *destination_pixel;
+          uint32_t rgb = surface_format->Rmask | surface_format->Gmask | surface_format->Bmask;
+          *destination_pixel++ = (blend_pixel(foreground, dst, coverage, 0x00810081) & rgb)
+            | (dst & surface_format->Amask);
+          source_pixel++;
+          continue;
+        }
       } else if (metric->format == EGlyphFormatSubpixel) {
         unsigned coverage_or = source_pixel[0] | source_pixel[1] | source_pixel[2];
         unsigned coverage_and = source_pixel[0] & source_pixel[1] & source_pixel[2];
@@ -2498,9 +2520,16 @@ static void draw_glyph_bitmap(DrawGlyphContext *ctx, RenFont **fonts, RenFont *f
       src.b = *(source_pixel++);
       src.a = 0xFF;
 
-      r = (ctx->color.r * src.r * ctx->color.a + dst.r * (65025 - src.r * ctx->color.a) + 32767) / 65025;
-      g = (ctx->color.g * src.g * ctx->color.a + dst.g * (65025 - src.g * ctx->color.a) + 32767) / 65025;
-      b = (ctx->color.b * src.b * ctx->color.a + dst.b * (65025 - src.b * ctx->color.a) + 32767) / 65025;
+      if (ctx->color.a == 255) {
+        /* Exactly the same rounding as the 65025 denominator below. */
+        r = (ctx->color.r * src.r + dst.r * (255 - src.r) + 128) / 255;
+        g = (ctx->color.g * src.g + dst.g * (255 - src.g) + 128) / 255;
+        b = (ctx->color.b * src.b + dst.b * (255 - src.b) + 128) / 255;
+      } else {
+        r = (ctx->color.r * src.r * ctx->color.a + dst.r * (65025 - src.r * ctx->color.a) + 32767) / 65025;
+        g = (ctx->color.g * src.g * ctx->color.a + dst.g * (65025 - src.g * ctx->color.a) + 32767) / 65025;
+        b = (ctx->color.b * src.b * ctx->color.a + dst.b * (65025 - src.b * ctx->color.a) + 32767) / 65025;
+      }
       // the standard way of doing this would be SDL_GetRGBA, but that introduces a performance regression. needs to be investigated
       *destination_pixel++ = (unsigned int) dst.a << surface_format->Ashift | r << surface_format->Rshift | g << surface_format->Gshift | b << surface_format->Bshift;
     }
@@ -2687,6 +2716,35 @@ int ren_poly_cbox(RenPoint *points, int npoints, RenRect *cbox) {
   return 0;
 }
 
+/* Blend a solid color without allocating and scaling an intermediate surface.
+ * Each 16-bit lane matches SDL's floor division by 255, including alpha. */
+static void blend_rect(SDL_Surface *surface, const SDL_PixelFormatDetails *format, SDL_Rect rect, RenColor color) {
+  if (!color.a) return;
+  if (SDL_BYTESPERPIXEL(surface->format) == 4 &&
+      SDL_PIXELLAYOUT(surface->format) == SDL_PACKEDLAYOUT_8888 &&
+      SDL_GetSurfaceColorspace(surface) == SDL_COLORSPACE_SRGB &&
+      surface->pixels && !SDL_MUSTLOCK(surface)) {
+    uint32_t fill = (uint32_t)color.r << format->Rshift
+      | (uint32_t)color.g << format->Gshift
+      | (uint32_t)color.b << format->Bshift | format->Amask;
+    uint32_t padding = ~(format->Rmask | format->Gmask | format->Bmask | format->Amask);
+    fill |= padding;
+    const int width = rect.w, height = rect.h, pitch = surface->pitch;
+    uint8_t *row = (uint8_t *)surface->pixels + (size_t)rect.y * pitch + (size_t)rect.x * 4;
+    for (int y = 0; y < height; y++, row += pitch) {
+      uint32_t *pixels = (uint32_t *)row;
+      for (int x = 0; x < width; x++) {
+        pixels[x] = blend_pixel(fill, pixels[x], color.a, 0x00010001) | padding;
+      }
+    }
+  } else {
+    *(uint32_t *)draw_rect_surface->pixels = SDL_MapSurfaceRGBA(
+      draw_rect_surface, color.r, color.g, color.b, color.a
+    );
+    SDL_BlitSurfaceScaled(draw_rect_surface, NULL, surface, &rect, SDL_SCALEMODE_LINEAR);
+  }
+}
+
 static void raster_span(int y, int count, const FT_Span *spans, void *user) {
   RenPolyParams *param = (RenPolyParams *) user;
   if (y < param->clip.y || y >= param->clip.y + param->clip.h) return;
@@ -2698,13 +2756,9 @@ static void raster_span(int y, int count, const FT_Span *spans, void *user) {
       param->span_fn(param->userdata, &actual, spans[i].coverage);
       continue;
     }
-    *((uint32_t *) draw_rect_surface->pixels) = SDL_MapRGBA(
-      SDL_GetPixelFormatDetails(draw_rect_surface->format),
-      SDL_GetSurfacePalette(draw_rect_surface),
-      param->color.r, param->color.g, param->color.b,
-      (param->color.a * spans[i].coverage) >> 8
-    );
-    SDL_BlitSurfaceScaled(draw_rect_surface, NULL, param->surface, &actual, SDL_SCALEMODE_LINEAR);
+    RenColor color = param->color;
+    color.a = (color.a * spans[i].coverage) >> 8;
+    blend_rect(param->surface, param->pixel_format, actual, color);
   }
 }
 
@@ -2724,6 +2778,7 @@ bool ren_draw_poly_cb(RenSurface *rs, RenPoint *points, unsigned short npoints, 
   RenPolyParams params = {
     .color = color, .surface = rs->surface, .span_fn = span_fn, .userdata = userdata
   };
+  if (!span_fn) params.pixel_format = SDL_GetPixelFormatDetails(rs->surface->format);
   SDL_GetSurfaceClipRect(rs->surface, &params.clip);
   FT_Error error = FT_Outline_Render(library, &outline, &(FT_Raster_Params) {
     .target = NULL,
@@ -2740,14 +2795,6 @@ void ren_draw_poly(RenSurface *rs, RenPoint *points, unsigned short npoints, Ren
 }
 
 /******************* Rectangles **********************/
-static inline UNUSED RenColor blend_pixel(RenColor dst, RenColor src) {
-  int ia = 0xff - src.a;
-  dst.r = ((src.r * src.a) + (dst.r * ia)) >> 8;
-  dst.g = ((src.g * src.a) + (dst.g * ia)) >> 8;
-  dst.b = ((src.b * src.a) + (dst.b * ia)) >> 8;
-  return dst;
-}
-
 void ren_draw_rect(RenSurface *rs, RenRect rect, RenColor color, bool replace) {
   if (color.a == 0 && !replace) { return; }
 
@@ -2779,9 +2826,7 @@ void ren_draw_rect(RenSurface *rs, RenRect rect, RenColor color, bool replace) {
     SDL_GetSurfaceClipRect(surface, &clip);
     if (!SDL_GetRectIntersection(&clip, &dest_rect, &dest_rect)) return;
 
-    uint32_t *pixel = (uint32_t *)draw_rect_surface->pixels;
-    *pixel = SDL_MapSurfaceRGBA(draw_rect_surface, color.r, color.g, color.b, color.a);
-    SDL_BlitSurfaceScaled(draw_rect_surface, NULL, surface, &dest_rect, SDL_SCALEMODE_LINEAR);
+    blend_rect(surface, SDL_GetPixelFormatDetails(surface->format), dest_rect, color);
   }
 }
 

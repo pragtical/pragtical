@@ -51,12 +51,13 @@ struct RenCache {
   uint64_t revision;
   const RenBackend *backend;
   RenSurface rensurface;
-  /* Large window lists retain one deterministic command snapshot. Comparing
-   * it avoids grid hashing for unchanged or densely changing frames. */
+  /* Large window lists and images retain one deterministic command snapshot.
+   * Comparing it avoids hashing unchanged or densely changing frames. */
   uint8_t *previous_command_buf;
   size_t previous_command_size;
   size_t previous_command_capacity;
   bool cells_valid;
+  bool large_pixel_command;
 };
 
 void rencache_init(RenCache *rc);
