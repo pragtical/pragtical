@@ -6,22 +6,13 @@
 #include <assert.h>
 
 #include "api.h"
-#include "utils/lxlauxlib.h"
+#include "utils/helpers.h"
 #include "renderer/backend.h"
 #include "renderer/renderer.h"
 #include "renderer/cache.h"
 
 extern int RENDERER_FONT_REF;
 extern int RENDERER_CANVAS_REF;
-
-static RenCache *push_canvas(lua_State *L, SDL_Surface *surface) {
-  RenCache *canvas = lua_newuserdata(L, sizeof(RenCache));
-  luaL_setmetatable(L, API_TYPE_CANVAS);
-  rencache_init(canvas);
-  canvas->backend->init_canvas(canvas, surface);
-  rencache_begin_frame(canvas);
-  return canvas;
-}
 
 static SDL_Surface *canvas_surface(RenCache *canvas) {
   return canvas->backend->get_canvas_surface(canvas);
@@ -34,8 +25,8 @@ static void canvas_size(RenCache *canvas, int *width, int *height) {
 static int f_new(lua_State *L) {
   lua_Number w = luaL_checknumber(L, 1);
   lua_Number h = luaL_checknumber(L, 2);
-  RenColor color = luaXL_checkcolor(L, 3, 0);
-  bool transparency = luaXL_optboolean(L, 4, true);
+  RenColor color = api_check_color(L, 3, 0);
+  bool transparency = api_opt_boolean(L, 4, true);
 
   SDL_Surface *surface = SDL_CreateSurface(
     w, h, transparency ? SDL_PIXELFORMAT_RGBA32 : SDL_PIXELFORMAT_RGB24
@@ -46,7 +37,7 @@ static int f_new(lua_State *L) {
     SDL_MapSurfaceRGBA(surface, color.r, color.g, color.b, color.a)
   );
 
-  push_canvas(L, surface);
+  api_push_canvas(L, surface);
 
   return 1;
 }
@@ -66,7 +57,7 @@ static int f_load_image(lua_State *L) {
     surface = new;
   }
 
-  push_canvas(L, surface);
+  api_push_canvas(L, surface);
   return 1;
 
 error:
@@ -93,7 +84,7 @@ static int f_load_svg_image(lua_State *L) {
     surface = new;
   }
 
-  push_canvas(L, surface);
+  api_push_canvas(L, surface);
   return 1;
 
 error:
@@ -187,6 +178,16 @@ static int f_copy(lua_State *L) {
   );
   bool scaled = (new_w != w || new_h != h);
   SDL_Surface *surface_copy;
+  if (full_surface && scaled && mode != SDL_SCALEMODE_INVALID && canvas->backend->scale_canvas) {
+    /* Keep GPU canvases on their backend; reading the CPU surface downloads it. */
+    surface_copy = SDL_CreateSurface(new_w, new_h, canvas->rensurface.surface->format);
+    if (surface_copy) {
+      RenCache *copy = api_push_canvas(L, surface_copy);
+      canvas->backend->scale_canvas(copy, canvas, mode);
+      return 1;
+    }
+    goto error;
+  }
   SDL_Surface *surface = canvas_surface(canvas);
   if (full_surface && !scaled) {
     surface_copy = SDL_DuplicateSurface(surface);
@@ -200,13 +201,14 @@ static int f_copy(lua_State *L) {
     SDL_BlitSurfaceScaled(surface, &src_rect, surface_copy, NULL, mode);
   }
 
+error:
   if(!surface_copy) {
     lua_pushnil(L);
     lua_pushfstring(L, "Error creating new canvas: %s", SDL_GetError());
     return 2;
   }
 
-  push_canvas(L, surface_copy);
+  api_push_canvas(L, surface_copy);
 
   return 1;
 }
@@ -241,7 +243,7 @@ static int f_clear(lua_State *L) {
   if (lua_isnoneornil(L, 2))
     color = (RenColor) { .r = 0, .g = 0, .b = 0, .a = 0 };
   else
-    color = luaXL_checkcolor(L, 6, 255);
+    color = api_check_color(L, 6, 255);
 
   int w, h;
   canvas_size(canvas, &w, &h);
@@ -273,8 +275,8 @@ static int f_draw_rect(lua_State *L) {
   lua_Number y = luaL_checknumber(L, 3);
   lua_Number w = luaL_checknumber(L, 4);
   lua_Number h = luaL_checknumber(L, 5);
-  RenColor color = luaXL_checkcolor(L, 6, 255);
-  bool replace = luaXL_optboolean(L, 7, false);
+  RenColor color = api_check_color(L, 6, 255);
+  bool replace = api_opt_boolean(L, 7, false);
 
   RenRect rect = { .x = x, .y = y, .width = w, .height = h };
   rencache_draw_rect(canvas, rect, color, replace);
@@ -291,7 +293,7 @@ static int f_draw_poly(lua_State *L) {
   RenCache *canvas = luaL_checkudata(L, 1, API_TYPE_CANVAS);
 
   luaL_checktype(L, 2, LUA_TTABLE);
-  RenColor color = luaXL_checkcolor(L, 3, 255);
+  RenColor color = api_check_color(L, 3, 255);
   lua_settop(L, 3);
 
   luaL_checkstack(L, 3, "not enough stack slots for polygon");
@@ -354,7 +356,7 @@ static int f_draw_poly(lua_State *L) {
 static int f_draw_text(lua_State *L) {
   RenCache *canvas = luaL_checkudata(L, 1, API_TYPE_CANVAS);
   RenFont* fonts[FONT_FALLBACK_MAX];
-  font_retrieve(L, fonts, 2);
+  api_get_fonts(L, fonts, 2);
 
 #ifndef LUA_JITLIBNAME
   // stores a reference to this font to the reference table
@@ -374,8 +376,8 @@ static int f_draw_text(lua_State *L) {
   const char *text = luaL_checklstring(L, 3, &len);
   double x = luaL_checknumber(L, 4);
   int y = luaL_checkinteger(L, 5);
-  RenColor color = luaXL_checkcolor(L, 6, 255);
-  RenTab tab = luaXL_checktab(L, 7);
+  RenColor color = api_check_color(L, 6, 255);
+  RenTab tab = api_check_tab(L, 7);
 
   double end_x = rencache_draw_text(canvas, fonts, text, len, x, y, color, tab);
   lua_pushnumber(L, end_x);
@@ -390,7 +392,7 @@ static int f_draw_canvas(lua_State *L) {
 
   lua_Number x = luaL_checknumber(L, 3);
   lua_Number y = luaL_checknumber(L, 4);
-  bool blend = luaXL_optboolean(L, 5, true);
+  bool blend = api_opt_boolean(L, 5, true);
 
   canvas_dst->backend->copy_canvas(canvas_dst, canvas_src, x, y, blend);
 

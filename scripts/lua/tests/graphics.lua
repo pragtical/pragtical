@@ -351,6 +351,55 @@ print("fallback fixture passed")
     test.equal(capture(after_text), expected)
   end)
 
+  test.test("scales full canvases with the same pixels as software crops", function()
+    local source = canvas.new(17, 13, {0, 0, 0, 255}, true)
+    local padded = canvas.new(19, 15, {0, 0, 0, 255}, true)
+    local rows = {}
+    for y = 0, 12 do
+      for x = 0, 16 do
+        rows[#rows + 1] = string.char(x * 15, y * 20, (x * 41 + y * 73) % 256, 255)
+      end
+    end
+    local pixels = table.concat(rows)
+    source:set_pixels(pixels, 0, 0, 17, 13)
+    padded:set_pixels(pixels, 0, 0, 17, 13)
+    for _, mode in ipairs {"nearest", "linear"} do
+      for _, size in ipairs {{31, 29}, {9, 7}, {1, 1}, {34, 26}} do
+        local w, h = size[1], size[2]
+        local scaled = source:scaled(w, h, mode)
+        local reference = padded:copy(0, 0, 17, 13, w, h, mode)
+        test.equal(scaled:get_pixels(), reference:get_pixels(), mode .. " " .. w .. "x" .. h)
+      end
+    end
+  end)
+
+  test.test("preserves polygon batch order across clipping and other draws", function()
+    local font = renderer.font.load(DATADIR .. "/fonts/FiraSans-Regular.ttf", 14, {
+      antialiasing = "grayscale"
+    })
+    local actions = {
+      function(c) c:draw_poly({{0, 0}, {80, 60}, {0, 60}, {80, 0}}, {210, 20, 60, 170}) end,
+      function(c) c:draw_poly({{5, 55}, {5, 55, 40, 2, 75, 55}}, {20, 210, 60, 120}) end,
+      function(c) c:draw_rect(10, 10, 40, 30, {30, 80, 230, 150}) end,
+      function(c) c:draw_poly({{2, 20}, {78, 25}, {40, 58}}, {230, 180, 20, 200}) end,
+      function(c) c:draw_text(font, "Batch", 12, 18, {230, 240, 250, 200}) end,
+      function(c) c:draw_poly({{0, 30}, {80, 35}, {40, 5}}, {160, 20, 200, 140}) end,
+      function(c) c:set_pixels(string.rep(string.char(20, 90, 130, 255), 80), 0, 30, 80, 1) end
+    }
+    local function draw(flush)
+      local c = canvas.new(80, 60, {20, 25, 30, 255}, true)
+      c:render()
+      for i, action in ipairs(actions) do
+        c:set_clip_rect(i, i, 80 - i * 2, 60 - i * 2)
+        action(c)
+        if flush then c:render() end
+      end
+      c:render()
+      return c:scaled(120, 90, "linear"):get_pixels()
+    end
+    test.equal(draw(false), draw(true))
+  end)
+
   test.test("supports canvas pixel, copy and image loading operations", function(context)
     local c = canvas.new(2, 2, {0, 0, 0, 255}, true)
     local width, height = c:get_size()

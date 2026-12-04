@@ -192,8 +192,6 @@ void rencache_init(RenCache *rc) {
   rc->command_buf = NULL;
   rc->command_buf_idx = 0;
   rc->command_buf_size = 0;
-  rc->cells_prev = rc->cells_buf1;
-  rc->cells = rc->cells_buf2;
   rc->invalidated = true;
 }
 
@@ -203,6 +201,8 @@ void rencache_uninit(RenCache *rc) {
     if (rc->command_buf)
       SDL_free(rc->command_buf);
     SDL_free(rc->previous_command_buf);
+    SDL_free(rc->cell_buf);
+    SDL_free(rc->rect_buf);
     rencache_init(rc);
   }
 }
@@ -298,6 +298,12 @@ void rencache_draw_pixels(RenCache *ren_cache, RenRect rect, const char* bytes, 
       memcpy(cmd->bytes, bytes, sz);
       cmd->len = len;
       cmd->rect = rect;
+      if (ren_cache->window_target && !ren_cache->backend->use_full_frame_regions && len >= 256 * 1024) {
+        RenRect visible = intersect_rects(rect, ren_cache->last_clip_rect);
+        if (visible.width * visible.height >=
+            ren_cache->screen_rect.width * ren_cache->screen_rect.height / 2)
+          ren_cache->large_pixel_command = true;
+      }
     }
   }
 }
@@ -337,29 +343,23 @@ static void update_overlapping_cells(RenCache *ren_cache, RenRect r, unsigned h)
 }
 
 
-static bool command_intersects_region(Command *cmd, RenRect clip, RenRect region) {
-  RenRect r = intersect_rects(cmd->command[0], clip);
-  r = intersect_rects(r, region);
-  return r.width > 0 && r.height > 0;
-}
-
 static bool backend_can_replay_region_natively(RenCache *ren_cache, RenSurface *surface, RenRect region) {
   if (!ren_cache->window_target || show_debug)
     return false;
   if (ren_cache->backend->can_native_region &&
       ren_cache->backend->can_native_region(ren_cache, surface, region)) {
     Command *cmd = NULL;
-    RenRect cr = ren_cache->screen_rect;
+    RenRect cr = region;
     while (next_command(ren_cache, &cmd)) {
       SetClipCommand *ccmd = (SetClipCommand*)&cmd->command;
       DrawTextCommand *tcmd = (DrawTextCommand*)&cmd->command;
 
       if (cmd->type == SET_CLIP) {
-        cr = ccmd->rect;
+        cr = intersect_rects(ccmd->rect, region);
         continue;
       }
 
-      if (cmd->type != DRAW_TEXT || !command_intersects_region(cmd, cr, region))
+      if (cmd->type != DRAW_TEXT || !rects_overlap(cmd->command[0], cr))
         continue;
 
       if (!ren_cache->backend->can_native_text)
@@ -375,7 +375,7 @@ static bool backend_can_replay_region_natively(RenCache *ren_cache, RenSurface *
   }
 
   Command *cmd = NULL;
-  RenRect cr = ren_cache->screen_rect;
+  RenRect cr = region;
   while (next_command(ren_cache, &cmd)) {
     SetClipCommand *ccmd = (SetClipCommand*)&cmd->command;
     DrawRectCommand *rcmd = (DrawRectCommand*)&cmd->command;
@@ -385,11 +385,11 @@ static bool backend_can_replay_region_natively(RenCache *ren_cache, RenSurface *
     DrawPixelsCommand *pcmd = (DrawPixelsCommand*)&cmd->command;
 
     if (cmd->type == SET_CLIP) {
-      cr = ccmd->rect;
+      cr = intersect_rects(ccmd->rect, region);
       continue;
     }
 
-    if (!command_intersects_region(cmd, cr, region))
+    if (!rects_overlap(cmd->command[0], cr))
       continue;
 
     switch (cmd->type) {
@@ -520,16 +520,38 @@ void rencache_end_frame(RenCache *ren_cache) {
   int width = ceil(ren_cache->screen_rect.width / RENCACHE_CELL_SIZE);
   int height = ceil(ren_cache->screen_rect.height / RENCACHE_CELL_SIZE);
   bool oversized = width > RENCACHE_CELLS_X || height > RENCACHE_CELLS_Y;
+  /* Read-only canvases need no dirty-grid storage. In particular, don't put
+   * hundreds of kilobytes into each temporary canvas's Lua userdata. */
+  if (!ren_cache->rect_buf) {
+    ren_cache->rect_buf = SDL_malloc(sizeof(RenRect) * RENCACHE_CELLS_X * RENCACHE_CELLS_Y / 2);
+    if (!ren_cache->rect_buf) {
+      fprintf(stderr, "Error allocating render cache rectangles\n");
+      exit(1);
+    }
+  }
   bool force_full = false;
   bool prefer_full = ren_cache->window_target && ren_cache->backend->use_full_frame_regions &&
     ren_cache->backend->use_full_frame_regions(ren_cache, &force_full);
+  /* Compare large image records directly instead of hashing every pixel.
+   * Keep this to images covering most of a window to avoid broad redraws. */
+  bool compare_commands = prefer_full || ren_cache->large_pixel_command;
   enum CommandChanges changes = COMMANDS_SPARSE;
-  if (prefer_full || oversized) {
+  if (compare_commands || oversized) {
     while (next_command(ren_cache, &cmd))
       if (cmd->type == DRAW_CANVAS) prepare_canvas((DrawCanvasCommand*)cmd->command);
-    if (prefer_full && !ren_cache->invalidated) changes = command_changes(ren_cache);
+    if (compare_commands && !ren_cache->invalidated) changes = command_changes(ren_cache);
   }
   bool hash_cells = !oversized && changes == COMMANDS_SPARSE;
+  if (hash_cells && !ren_cache->cell_buf) {
+    size_t count = RENCACHE_CELLS_X * RENCACHE_CELLS_Y;
+    ren_cache->cell_buf = SDL_calloc(count * 2, sizeof(unsigned));
+    if (!ren_cache->cell_buf) {
+      fprintf(stderr, "Error allocating render cache grid\n");
+      exit(1);
+    }
+    ren_cache->cells = ren_cache->cell_buf;
+    ren_cache->cells_prev = ren_cache->cell_buf + count;
+  }
   if (hash_cells) {
     for (int y = 0; y < height; y++)
       for (int x = 0; x < width; x++) ren_cache->cells[cell_idx(x, y)] = HASH_INITIAL;
@@ -546,7 +568,7 @@ void rencache_end_frame(RenCache *ren_cache) {
       DrawCanvasCommand *c = (DrawCanvasCommand*)cmd->command;
       /* Finish pending source draws before hashing, even if the parent ends
        * up unchanged or this canvas is outside its dirty regions. */
-      if (!prefer_full) prepare_canvas(c);
+      if (!compare_commands) prepare_canvas(c);
     }
     RenRect r = intersect_rects(cmd->command[0], cr);
     if (r.width > 0 && r.height > 0)
@@ -614,7 +636,7 @@ void rencache_end_frame(RenCache *ren_cache) {
           }
           continue;
         }
-        if (!command_intersects_region(cmd, cr, r)) continue;
+        if (!rects_overlap(cmd->command[0], current_clip)) continue;
         switch (cmd->type) {
           case SET_CLIP:
             break;
@@ -667,7 +689,7 @@ void rencache_end_frame(RenCache *ren_cache) {
   } else if (changes != COMMANDS_UNCHANGED) {
     ren_cache->cells_valid = false;
   }
-  if (prefer_full) {
+  if (compare_commands) {
     /* Reuse the old snapshot for next frame's recording, without copying a
      * large command list or retaining references to its source objects. */
     uint8_t *tmp = ren_cache->previous_command_buf;
@@ -681,6 +703,7 @@ void rencache_end_frame(RenCache *ren_cache) {
     ren_cache->previous_command_size = 0;
   }
   ren_cache->command_buf_idx = 0;
+  ren_cache->large_pixel_command = false;
   ren_cache->invalidated = false;
   fallback_font_trim();
 }

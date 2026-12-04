@@ -12,6 +12,10 @@
 #include "renderer/shaders/gpu_canvas.frag.dxil.h"
 #include "renderer/shaders/gpu_canvas.frag.msl.h"
 #include "renderer/shaders/gpu_canvas.frag.spv.h"
+#include "renderer/shaders/gpu_canvas_scale.frag.dxbc.h"
+#include "renderer/shaders/gpu_canvas_scale.frag.dxil.h"
+#include "renderer/shaders/gpu_canvas_scale.frag.msl.h"
+#include "renderer/shaders/gpu_canvas_scale.frag.spv.h"
 #include "renderer/shaders/gpu_canvas.vert.dxbc.h"
 #include "renderer/shaders/gpu_canvas.vert.dxil.h"
 #include "renderer/shaders/gpu_canvas.vert.msl.h"
@@ -115,8 +119,9 @@ typedef struct {
 } GpuBatchRun;
 
 typedef struct {
-  float x, y, coverage;
-} GpuPolyVertex;
+  float x, y, width, height;
+  RenColor color;
+} GpuPolyInstance;
 
 typedef struct {
   SDL_Surface *surface;
@@ -129,7 +134,7 @@ typedef struct {
   SDL_GPUBuffer *quad_vertex_buffer;
   SDL_GPUTransferBuffer *quad_transfer;
   GpuBatchRun *batch_runs;
-  GpuPolyVertex *poly_vertices;
+  GpuPolyInstance *poly_instances;
   Uint32 transfer_size;
   Uint32 poly_vertex_buffer_size;
   Uint32 poly_transfer_size;
@@ -138,7 +143,8 @@ typedef struct {
   Uint32 quad_vertex_buffer_size;
   Uint32 quad_transfer_size;
   int batch_run_capacity;
-  int poly_vertex_capacity;
+  int poly_instance_capacity;
+  int poly_instance_count;
   SDL_PixelFormat texture_pixel_format;
   int texture_w, texture_h;
   bool needs_full_upload;
@@ -174,13 +180,6 @@ typedef struct {
 } GpuQueuedCanvas;
 
 typedef struct {
-  RenColor color;
-  SDL_Rect clip;
-  Uint32 first_vertex;
-  Uint32 vertex_count;
-} GpuQueuedPoly;
-
-typedef struct {
   SDL_Rect dst;
   const Uint8 *bytes;
   Uint64 source_pitch;
@@ -210,8 +209,6 @@ typedef struct {
   GpuNativeRect pending_native_rects[GPU_NATIVE_RECT_BATCH_SIZE];
   GpuQueuedGlyph *pending_text_glyphs;
   GpuQueuedCanvas *pending_canvases;
-  GpuQueuedPoly *pending_polys;
-  GpuPolyVertex *pending_poly_vertices;
   GpuQueuedPixels *pending_pixels;
   SDL_GPUTransferBuffer *validation_transfer;
   Uint32 validation_transfer_size;
@@ -223,10 +220,6 @@ typedef struct {
   int pending_text_glyph_capacity;
   int pending_canvas_count;
   int pending_canvas_capacity;
-  int pending_poly_count;
-  int pending_poly_capacity;
-  int pending_poly_vertex_count;
-  int pending_poly_vertex_capacity;
   int pending_pixel_count;
   int pending_pixel_capacity;
   Uint32 pending_pixel_upload_size;
@@ -317,6 +310,8 @@ static GpuAtlasTexturePoolEntry gpu_atlas_texture_pool[GPU_ATLAS_TEXTURE_POOL_SI
 static int gpu_atlas_texture_pool_count = 0;
 static size_t gpu_atlas_texture_pool_bytes = 0;
 static SDL_GPUDevice *gpu_device = NULL;
+static SDL_GPUFence *gpu_canvas_submissions[8];
+static unsigned gpu_canvas_submission_index;
 static int gpu_device_ref_count = 0;
 static bool gpu_backend_disabled = false;
 static bool gpu_window_device_ready = false;
@@ -336,6 +331,7 @@ static struct {
   GpuPowerPreference power;
 } gpu_options;
 static SDL_GPUGraphicsPipeline *gpu_canvas_blend_pipeline = NULL;
+static SDL_GPUGraphicsPipeline *gpu_canvas_scale_pipeline = NULL;
 static SDL_GPUGraphicsPipeline *gpu_canvas_batch_pipeline = NULL;
 static SDL_GPUGraphicsPipeline *gpu_canvas_batch_replace_pipeline = NULL;
 static SDL_GPUSampler *gpu_canvas_sampler = NULL;
@@ -368,6 +364,8 @@ static bool gpu_ensure_canvas_pipeline(SDL_GPUDevice *device);
 static bool gpu_ensure_canvas_batch_replace_pipeline(SDL_GPUDevice *device);
 static bool gpu_ensure_poly_pipeline(SDL_GPUDevice *device);
 static bool gpu_submit_and_wait(SDL_GPUDevice *device, SDL_GPUCommandBuffer *cmd);
+static bool gpu_submit_canvas_work(SDL_GPUDevice *device, SDL_GPUCommandBuffer *cmd);
+static void gpu_drain_canvas_work(SDL_GPUDevice *device);
 static bool gpu_flush_queued_text(
   GpuWindowData *data,
   SDL_GPUCommandBuffer *cmd,
@@ -400,7 +398,7 @@ static bool gpu_flush_window_batches(GpuWindowData *data, GpuBatchQueueMask queu
   if ((queues & GPU_BATCH_QUEUE_CANVASES) && data->pending_canvas_count > 0 &&
       !gpu_flush_queued_canvases(data, data->command_buffer))
     return false;
-  if ((queues & GPU_BATCH_QUEUE_POLYS) && data->pending_poly_count > 0 &&
+  if ((queues & GPU_BATCH_QUEUE_POLYS) && data->frame.poly_instance_count > 0 &&
       !gpu_flush_queued_polys(data, data->command_buffer))
     return false;
   if ((queues & GPU_BATCH_QUEUE_PIXELS) && data->pending_pixel_count > 0 &&
@@ -540,10 +538,6 @@ typedef struct {
 } GpuPolyVertexUniforms;
 
 typedef struct {
-  float color[4];
-} GpuPolyFragmentUniforms;
-
-typedef struct {
   float dst[4];
   float color[4];
 } GpuRectInstance;
@@ -678,8 +672,8 @@ static void gpu_destroy_bridge_resources(SDL_GPUDevice *device, GpuFrameBridge *
   }
   SDL_free(frame->batch_runs);
   frame->batch_runs = NULL;
-  SDL_free(frame->poly_vertices);
-  frame->poly_vertices = NULL;
+  SDL_free(frame->poly_instances);
+  frame->poly_instances = NULL;
   frame->transfer_size = 0;
   frame->poly_vertex_buffer_size = 0;
   frame->poly_transfer_size = 0;
@@ -688,7 +682,8 @@ static void gpu_destroy_bridge_resources(SDL_GPUDevice *device, GpuFrameBridge *
   frame->quad_vertex_buffer_size = 0;
   frame->quad_transfer_size = 0;
   frame->batch_run_capacity = 0;
-  frame->poly_vertex_capacity = 0;
+  frame->poly_instance_capacity = 0;
+  frame->poly_instance_count = 0;
   frame->texture_w = 0;
   frame->texture_h = 0;
   frame->needs_full_upload = true;
@@ -1026,9 +1021,9 @@ static GpuBatchRun *gpu_ensure_batch_runs(GpuFrameBridge *frame, int count) {
   return frame->batch_runs;
 }
 
-static bool gpu_ensure_poly_vertex_scratch(GpuFrameBridge *frame, int count) {
-  return gpu_grow_buffer((void **) &frame->poly_vertices, &frame->poly_vertex_capacity,
-                         count, sizeof(GpuPolyVertex), 32);
+static bool gpu_ensure_poly_instance_scratch(GpuFrameBridge *frame, int count) {
+  return gpu_grow_buffer((void **) &frame->poly_instances, &frame->poly_instance_capacity,
+                         count, sizeof(GpuPolyInstance), 256);
 }
 
 static SDL_GPURenderPass *gpu_begin_configured_render_pass(
@@ -1190,10 +1185,6 @@ static Uint32 gpu_emit_texture_quad(
 
 static bool gpu_color_equal(RenColor a, RenColor b) {
   return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
-}
-
-static bool gpu_rect_equal(SDL_Rect a, SDL_Rect b) {
-  return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
 }
 
 static bool gpu_rects_overlap(SDL_Rect a, SDL_Rect b) {
@@ -2457,188 +2448,75 @@ static bool gpu_draw_pixels_native(
 
 typedef struct {
   GpuFrameBridge *frame;
-  int vertex_count;
-  uint8_t alpha;
+  int first_instance;
+  RenColor color;
 } GpuPolyBuilder;
 
 static void gpu_collect_poly_span(void *userdata, const SDL_Rect *span, uint8_t coverage) {
   GpuPolyBuilder *builder = userdata;
-  int alpha = (builder->alpha * coverage) >> 8;
-  if (alpha == 0)
-    return;
+  RenColor color = builder->color;
+  color.a = (color.a * coverage) >> 8;
+  if (!color.a) return;
 
-  /* Match Surface's integer coverage/alpha multiplication before GPU blending. */
-  float opacity = (float) alpha / builder->alpha;
-  float x = span->x, y = span->y, right = x + span->w, bottom = y + span->h;
-  int count = builder->vertex_count;
-  GpuPolyVertex *vertices = builder->frame->poly_vertices;
-  if (count >= 6) {
-    GpuPolyVertex *last = vertices + count - 6;
-    if (last[0].x == x && last[1].x == right && last[2].y == y &&
-        last[0].coverage == opacity) {
-      last[2].y = last[4].y = last[5].y = bottom;
+  GpuFrameBridge *frame = builder->frame;
+  int count = frame->poly_instance_count;
+  if (count > builder->first_instance) {
+    GpuPolyInstance *last = &frame->poly_instances[count - 1];
+    if (last->x == span->x && last->width == span->w &&
+        last->y + last->height == span->y && last->color.a == color.a) {
+      last->height += span->h;
       return;
     }
   }
-
-  if (!gpu_ensure_poly_vertex_scratch(builder->frame, count + 6))
-    gpu_abort("Error allocating polygon coverage vertices");
-  vertices = builder->frame->poly_vertices + count;
-  vertices[0] = (GpuPolyVertex) { x, y, opacity };
-  vertices[1] = (GpuPolyVertex) { right, y, opacity };
-  vertices[2] = (GpuPolyVertex) { right, bottom, opacity };
-  vertices[3] = vertices[0];
-  vertices[4] = vertices[2];
-  vertices[5] = (GpuPolyVertex) { x, bottom, opacity };
-  builder->vertex_count += 6;
+  if (!gpu_ensure_poly_instance_scratch(frame, count + 1))
+    gpu_abort("Error allocating polygon coverage instances");
+  frame->poly_instances[count] = (GpuPolyInstance) {
+    .x = span->x, .y = span->y, .width = span->w, .height = span->h, .color = color
+  };
+  frame->poly_instance_count++;
 }
 
-static bool gpu_collect_poly_vertices(
+static bool gpu_collect_poly_instances(
   GpuFrameBridge *frame, RenSurface *surface, RenPoint *points,
-  unsigned short npoints, RenColor color, int *vertex_count
+  unsigned short npoints, RenColor color
 ) {
-  GpuPolyBuilder builder = { .frame = frame, .alpha = color.a };
-  /* FreeType supplies non-overlapping coverage spans, including intersecting
-     contours and thin strokes. Keep compositing and submission on the GPU. */
-  bool ok = ren_draw_poly_cb(surface, points, npoints, color, gpu_collect_poly_span, &builder);
-  *vertex_count = builder.vertex_count;
-  return ok;
+  GpuPolyBuilder builder = { .frame = frame, .first_instance = frame->poly_instance_count, .color = color };
+  /* Keep FreeType's nonzero winding and exact coverage for intersecting paths.
+   * Each clipped span carries its color, so all polygons share one draw. */
+  if (ren_draw_poly_cb(surface, points, npoints, color, gpu_collect_poly_span, &builder))
+    return true;
+  frame->poly_instance_count = builder.first_instance;
+  return false;
 }
 
-static bool gpu_draw_poly_vertices_to_bridge(
-  SDL_GPUDevice *device, SDL_GPUCommandBuffer *cmd, GpuFrameBridge *frame,
-  SDL_Surface *surface, GpuPolyVertex *vertices, int vertex_count, RenRect bounds, RenColor color
-) {
-  if (!device || !cmd || !frame || !surface || !vertices || vertex_count <= 0)
+static bool gpu_draw_poly_batch(SDL_GPUDevice *device, SDL_GPUCommandBuffer *cmd, GpuFrameBridge *frame) {
+  if (!frame->poly_instance_count) return true;
+  if (!device || !cmd || !frame->texture || !gpu_ensure_poly_pipeline(device))
     return false;
-  if (!gpu_ensure_poly_pipeline(device))
-    return false;
-
-  gpu_ensure_bridge_texture(device, frame, surface->w, surface->h);
-  if (!frame->texture)
-    return false;
-
-  Uint32 upload_size = vertex_count * sizeof(GpuPolyVertex);
+  Uint32 count = (Uint32)frame->poly_instance_count;
+  Uint32 upload_size = count * sizeof(GpuPolyInstance);
   gpu_ensure_bridge_poly_buffers(device, frame, upload_size);
-
-  GpuPolyVertex *map = SDL_MapGPUTransferBuffer(device, frame->poly_transfer, true);
-  if (!map)
-    return false;
-  SDL_memcpy(map, vertices, upload_size);
+  void *map = SDL_MapGPUTransferBuffer(device, frame->poly_transfer, true);
+  if (!map) return false;
+  SDL_memcpy(map, frame->poly_instances, upload_size);
   SDL_UnmapGPUTransferBuffer(device, frame->poly_transfer);
-
   gpu_upload_batch_vertices(cmd, frame->poly_transfer, frame->poly_vertex_buffer, upload_size);
 
-  SDL_Rect scissor = gpu_pixel_rect_from_ren_rect(surface, bounds);
-  SDL_Rect clip;
-  if (!SDL_GetSurfaceClipRect(surface, &clip))
-    return false;
-  if (!SDL_GetRectIntersection(&scissor, &clip, &scissor) || scissor.w <= 0 || scissor.h <= 0)
-    return true;
-
   SDL_GPURenderPass *pass = gpu_begin_batch_render_pass(
-    cmd, frame->texture, frame->texture_w, frame->texture_h, &scissor
+    cmd, frame->texture, frame->texture_w, frame->texture_h, NULL
   );
   SDL_GPUGraphicsPipeline *bound_pipeline = NULL;
   gpu_bind_batch_pipeline(pass, gpu_poly_batch_material(), &bound_pipeline);
-
   gpu_bind_batch_vertex_buffer(pass, frame->poly_vertex_buffer);
-
-  GpuPolyFragmentUniforms fragment_uniforms;
-  gpu_color_to_float(color, fragment_uniforms.color);
-  SDL_PushGPUFragmentUniformData(cmd, 0, &fragment_uniforms, sizeof(fragment_uniforms));
-  SDL_DrawGPUPrimitives(pass, vertex_count, 1, 0, 0);
+  SDL_DrawGPUPrimitives(pass, 6, count, 0, 0);
   SDL_EndGPURenderPass(pass);
-  return true;
-}
-
-static bool gpu_queue_window_native_poly(
-  GpuWindowData *data, SDL_Rect clip, GpuPolyVertex *vertices, int vertex_count, RenColor color
-) {
-  if (!data || !vertices || vertex_count <= 0 || clip.w <= 0 || clip.h <= 0)
-    return false;
-
-  if (!gpu_grow_buffer((void **) &data->pending_poly_vertices, &data->pending_poly_vertex_capacity,
-                       data->pending_poly_vertex_count + vertex_count, sizeof(GpuPolyVertex), 256)) {
-    fprintf(stderr, "Error allocating SDL GPU pending polygon vertices\n");
-    exit(1);
-  }
-
-  Uint32 first_vertex = (Uint32) data->pending_poly_vertex_count;
-  SDL_memcpy(
-    data->pending_poly_vertices + data->pending_poly_vertex_count,
-    vertices,
-    (size_t) vertex_count * sizeof(GpuPolyVertex)
-  );
-  data->pending_poly_vertex_count += vertex_count;
-
-  if (data->pending_poly_count > 0) {
-    GpuQueuedPoly *last = &data->pending_polys[data->pending_poly_count - 1];
-    if (gpu_color_equal(last->color, color) &&
-        gpu_rect_equal(last->clip, clip) &&
-        last->first_vertex + last->vertex_count == first_vertex) {
-      last->vertex_count += (Uint32) vertex_count;
-      return true;
-    }
-  }
-
-  if (!gpu_grow_buffer((void **) &data->pending_polys, &data->pending_poly_capacity,
-                       data->pending_poly_count + 1, sizeof(GpuQueuedPoly), 64)) {
-    fprintf(stderr, "Error allocating SDL GPU pending polygons\n");
-    exit(1);
-  }
-
-  data->pending_polys[data->pending_poly_count++] = (GpuQueuedPoly) {
-    .color = color,
-    .clip = clip,
-    .first_vertex = first_vertex,
-    .vertex_count = (Uint32) vertex_count,
-  };
+  frame->poly_instance_count = 0;
   return true;
 }
 
 static bool gpu_flush_queued_polys(GpuWindowData *data, SDL_GPUCommandBuffer *cmd) {
-  if (!data || data->pending_poly_count == 0)
-    return true;
-  if (!cmd || !data->frame.texture || data->pending_poly_vertex_count <= 0)
-    return false;
-  if (!gpu_ensure_poly_pipeline(data->device))
-    return false;
-
-  Uint32 upload_size = (Uint32) data->pending_poly_vertex_count * sizeof(GpuPolyVertex);
-  gpu_ensure_bridge_poly_buffers(data->device, &data->frame, upload_size);
-
-  GpuPolyVertex *map = SDL_MapGPUTransferBuffer(data->device, data->frame.poly_transfer, true);
-  if (!map)
-    return false;
-  SDL_memcpy(map, data->pending_poly_vertices, upload_size);
-  SDL_UnmapGPUTransferBuffer(data->device, data->frame.poly_transfer);
-
-  gpu_upload_batch_vertices(cmd, data->frame.poly_transfer, data->frame.poly_vertex_buffer, upload_size);
-
-  SDL_GPURenderPass *pass = gpu_begin_batch_render_pass(
-    cmd, data->frame.texture, data->frame.texture_w, data->frame.texture_h, NULL
-  );
-  SDL_GPUGraphicsPipeline *bound_pipeline = NULL;
-  gpu_bind_batch_pipeline(pass, gpu_poly_batch_material(), &bound_pipeline);
-
-  gpu_bind_batch_vertex_buffer(pass, data->frame.poly_vertex_buffer);
-
-  for (int i = 0; i < data->pending_poly_count; i++) {
-    GpuQueuedPoly *poly = &data->pending_polys[i];
-    if (poly->vertex_count == 0 || poly->clip.w <= 0 || poly->clip.h <= 0)
-      continue;
-
-    GpuPolyFragmentUniforms fragment_uniforms;
-    gpu_color_to_float(poly->color, fragment_uniforms.color);
-    SDL_SetGPUScissor(pass, &poly->clip);
-    SDL_PushGPUFragmentUniformData(cmd, 0, &fragment_uniforms, sizeof(fragment_uniforms));
-    SDL_DrawGPUPrimitives(pass, poly->vertex_count, 1, poly->first_vertex, 0);
-  }
-
-  SDL_EndGPURenderPass(pass);
-  data->pending_poly_count = 0;
-  data->pending_poly_vertex_count = 0;
+  if (!data || !data->frame.poly_instance_count) return true;
+  if (!gpu_draw_poly_batch(data->device, cmd, &data->frame)) return false;
   data->frame_synced_during_replay = true;
   return true;
 }
@@ -2674,52 +2552,41 @@ static bool gpu_draw_poly_native(
   if (!gpu_flush_pending_canvas_barrier(data))
     gpu_abort("SDLGPU native canvas flush before poly failed");
 
-  int vertex_count = 0;
-  if (!gpu_collect_poly_vertices(&data->frame, surface, points, npoints, color, &vertex_count))
-    return false;
-  if (vertex_count == 0)
-    return true;
-
   if (!gpu_flush_window_batches(
-        data,
-        GPU_BATCH_QUEUE_RECTS
-          | GPU_BATCH_QUEUE_TEXT
-          | GPU_BATCH_QUEUE_PIXELS
+        data, GPU_BATCH_QUEUE_RECTS | GPU_BATCH_QUEUE_TEXT | GPU_BATCH_QUEUE_PIXELS
       ))
     gpu_abort("SDLGPU native batch flush before poly failed");
-
-  bool drawn = gpu_queue_window_native_poly(data, dst, data->frame.poly_vertices, vertex_count, color);
-  if (!drawn)
+  if (!gpu_collect_poly_instances(&data->frame, surface, points, npoints, color))
     return false;
 
   data->stats_native_polys++;
   return true;
 }
 
-static SDL_GPUShader *gpu_create_canvas_shader(SDL_GPUDevice *device, bool vertex) {
+static SDL_GPUShader *gpu_create_canvas_shader(SDL_GPUDevice *device, bool vertex, bool scale) {
   SDL_GPUShaderCreateInfo createinfo;
   SDL_zero(createinfo);
   createinfo.num_samplers = vertex ? 0 : 1;
-  createinfo.num_uniform_buffers = vertex ? 1 : 0;
+  createinfo.num_uniform_buffers = vertex || scale ? 1 : 0;
   createinfo.stage = vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
 
   SDL_GPUShaderFormat format = SDL_GetGPUShaderFormats(device);
   if (format & SDL_GPU_SHADERFORMAT_DXIL) {
     createinfo.format = SDL_GPU_SHADERFORMAT_DXIL;
-    createinfo.code = vertex ? gpu_canvas_vert_dxil : gpu_canvas_frag_dxil;
-    createinfo.code_size = vertex ? gpu_canvas_vert_dxil_len : gpu_canvas_frag_dxil_len;
+    createinfo.code = vertex ? gpu_canvas_vert_dxil : (scale ? gpu_canvas_scale_frag_dxil : gpu_canvas_frag_dxil);
+    createinfo.code_size = vertex ? gpu_canvas_vert_dxil_len : (scale ? gpu_canvas_scale_frag_dxil_len : gpu_canvas_frag_dxil_len);
   } else if (format & SDL_GPU_SHADERFORMAT_DXBC) {
     createinfo.format = SDL_GPU_SHADERFORMAT_DXBC;
-    createinfo.code = vertex ? gpu_canvas_vert_dxbc : gpu_canvas_frag_dxbc;
-    createinfo.code_size = vertex ? gpu_canvas_vert_dxbc_len : gpu_canvas_frag_dxbc_len;
+    createinfo.code = vertex ? gpu_canvas_vert_dxbc : (scale ? gpu_canvas_scale_frag_dxbc : gpu_canvas_frag_dxbc);
+    createinfo.code_size = vertex ? gpu_canvas_vert_dxbc_len : (scale ? gpu_canvas_scale_frag_dxbc_len : gpu_canvas_frag_dxbc_len);
   } else if (format & SDL_GPU_SHADERFORMAT_MSL) {
     createinfo.format = SDL_GPU_SHADERFORMAT_MSL;
-    createinfo.code = vertex ? gpu_canvas_vert_msl : gpu_canvas_frag_msl;
-    createinfo.code_size = vertex ? gpu_canvas_vert_msl_len : gpu_canvas_frag_msl_len;
+    createinfo.code = vertex ? gpu_canvas_vert_msl : (scale ? gpu_canvas_scale_frag_msl : gpu_canvas_frag_msl);
+    createinfo.code_size = vertex ? gpu_canvas_vert_msl_len : (scale ? gpu_canvas_scale_frag_msl_len : gpu_canvas_frag_msl_len);
   } else if (format & SDL_GPU_SHADERFORMAT_SPIRV) {
     createinfo.format = SDL_GPU_SHADERFORMAT_SPIRV;
-    createinfo.code = vertex ? gpu_canvas_vert_spv : gpu_canvas_frag_spv;
-    createinfo.code_size = vertex ? gpu_canvas_vert_spv_len : gpu_canvas_frag_spv_len;
+    createinfo.code = vertex ? gpu_canvas_vert_spv : (scale ? gpu_canvas_scale_frag_spv : gpu_canvas_frag_spv);
+    createinfo.code_size = vertex ? gpu_canvas_vert_spv_len : (scale ? gpu_canvas_scale_frag_spv_len : gpu_canvas_frag_spv_len);
   } else {
     return NULL;
   }
@@ -2761,7 +2628,7 @@ static SDL_GPUShader *gpu_create_canvas_batch_shader(SDL_GPUDevice *device, bool
 static SDL_GPUShader *gpu_create_poly_shader(SDL_GPUDevice *device, bool vertex) {
   SDL_GPUShaderCreateInfo createinfo;
   SDL_zero(createinfo);
-  createinfo.num_uniform_buffers = 1;
+  createinfo.num_uniform_buffers = vertex ? 1 : 0;
   createinfo.stage = vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
 
   SDL_GPUShaderFormat format = SDL_GetGPUShaderFormats(device);
@@ -2806,19 +2673,19 @@ static bool gpu_ensure_poly_pipeline(SDL_GPUDevice *device) {
   SDL_GPUVertexBufferDescription vertex_buffer;
   SDL_zero(vertex_buffer);
   vertex_buffer.slot = 0;
-  vertex_buffer.pitch = sizeof(GpuPolyVertex);
-  vertex_buffer.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+  vertex_buffer.pitch = sizeof(GpuPolyInstance);
+  vertex_buffer.input_rate = SDL_GPU_VERTEXINPUTRATE_INSTANCE;
 
   SDL_GPUVertexAttribute vertex_attributes[2];
   SDL_zeroa(vertex_attributes);
   vertex_attributes[0].location = 0;
   vertex_attributes[0].buffer_slot = 0;
-  vertex_attributes[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
+  vertex_attributes[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
   vertex_attributes[0].offset = 0;
   vertex_attributes[1].location = 1;
   vertex_attributes[1].buffer_slot = 0;
-  vertex_attributes[1].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT;
-  vertex_attributes[1].offset = offsetof(GpuPolyVertex, coverage);
+  vertex_attributes[1].format = SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM;
+  vertex_attributes[1].offset = offsetof(GpuPolyInstance, color);
 
   SDL_GPUColorTargetDescription color_target;
   SDL_zero(color_target);
@@ -3004,10 +2871,10 @@ static void gpu_destroy_rect_pipeline(SDL_GPUDevice *device) {
 }
 
 static SDL_GPUGraphicsPipeline *gpu_create_canvas_graphics_pipeline(
-  SDL_GPUDevice *device, SDL_GPUTextureFormat target_format, bool blend
+  SDL_GPUDevice *device, SDL_GPUTextureFormat target_format, bool blend, bool scale
 ) {
-  SDL_GPUShader *vertex_shader = gpu_create_canvas_shader(device, true);
-  SDL_GPUShader *fragment_shader = gpu_create_canvas_shader(device, false);
+  SDL_GPUShader *vertex_shader = gpu_create_canvas_shader(device, true, false);
+  SDL_GPUShader *fragment_shader = gpu_create_canvas_shader(device, false, scale);
   if (!vertex_shader || !fragment_shader) {
     if (vertex_shader) SDL_ReleaseGPUShader(device, vertex_shader);
     if (fragment_shader) SDL_ReleaseGPUShader(device, fragment_shader);
@@ -3115,7 +2982,7 @@ static bool gpu_ensure_canvas_pipeline(SDL_GPUDevice *device) {
   gpu_canvas_blend_pipeline = gpu_create_canvas_graphics_pipeline(
     device,
     SDL_GetGPUTextureFormatFromPixelFormat(SDL_PIXELFORMAT_BGRA32),
-    true
+    true, false
   );
   if (!gpu_canvas_blend_pipeline) {
     gpu_canvas_pipeline_failed = true;
@@ -3184,6 +3051,10 @@ static bool gpu_ensure_canvas_batch_replace_pipeline(SDL_GPUDevice *device) {
 }
 
 static void gpu_destroy_canvas_pipeline(SDL_GPUDevice *device) {
+  if (gpu_canvas_scale_pipeline) {
+    SDL_ReleaseGPUGraphicsPipeline(device, gpu_canvas_scale_pipeline);
+    gpu_canvas_scale_pipeline = NULL;
+  }
   if (gpu_canvas_sampler) {
     SDL_ReleaseGPUSampler(device, gpu_canvas_sampler);
     gpu_canvas_sampler = NULL;
@@ -4333,7 +4204,7 @@ static bool gpu_blit_texture_to_bridge(
     replace_pipeline = gpu_create_canvas_graphics_pipeline(
       device,
       target_format,
-      false
+      false, false
     );
     if (!replace_pipeline)
       return false;
@@ -4740,6 +4611,7 @@ static void gpu_release_device(void) {
   if (gpu_device_ref_count > 0)
     gpu_device_ref_count--;
   if (gpu_device_ref_count == 0 && gpu_device) {
+    gpu_drain_canvas_work(gpu_device);
     gpu_atlas_pool_clear(gpu_device);
     gpu_destroy_canvas_pipeline(gpu_device);
     gpu_destroy_rect_pipeline(gpu_device);
@@ -5009,14 +4881,6 @@ static void gpu_destroy_window(RenWindow *ren) {
     data->pending_canvases = NULL;
     data->pending_canvas_count = 0;
     data->pending_canvas_capacity = 0;
-    SDL_free(data->pending_polys);
-    data->pending_polys = NULL;
-    data->pending_poly_count = 0;
-    data->pending_poly_capacity = 0;
-    SDL_free(data->pending_poly_vertices);
-    data->pending_poly_vertices = NULL;
-    data->pending_poly_vertex_count = 0;
-    data->pending_poly_vertex_capacity = 0;
     SDL_free(data->pending_pixels);
     data->pending_pixels = NULL;
     data->pending_pixel_count = 0;
@@ -5068,8 +4932,7 @@ static void gpu_begin_frame(RenCache *cache, UNUSED RenRect *rects, UNUSED int c
   data->pending_native_rect_count = 0;
   data->pending_text_glyph_count = 0;
   data->pending_canvas_count = 0;
-  data->pending_poly_count = 0;
-  data->pending_poly_vertex_count = 0;
+  data->frame.poly_instance_count = 0;
   data->pending_pixel_count = 0;
   data->pending_pixel_upload_size = 0;
   data->pending_pixels_texture_w = 0;
@@ -5144,8 +5007,9 @@ static void gpu_submit_canvas_region_command(GpuCanvasData *data) {
     return;
   }
 
-  if (!gpu_flush_canvas_pending_text(data))
-    gpu_abort("SDLGPU canvas pending text flush failed");
+  if (!gpu_flush_canvas_pending_text(data) ||
+      !gpu_draw_poly_batch(data->device, data->command_buffer, &data->frame))
+    gpu_abort("SDLGPU canvas pending batch flush failed");
 
   SDL_GPUCommandBuffer *cmd = data->command_buffer;
   data->command_buffer = NULL;
@@ -5158,8 +5022,10 @@ static void gpu_submit_canvas_region_command(GpuCanvasData *data) {
   data->prev_active_frame_command_buffer = NULL;
   data->prev_active_frame_window_data = NULL;
 
-  if (!gpu_submit_and_wait(data->device, cmd))
-    gpu_abort("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
+  /* Later GPU submissions consume this texture in queue order. Readback waits
+   * when CPU pixels are actually requested, rather than at every region. */
+  if (!gpu_submit_canvas_work(data->device, cmd))
+    gpu_abort("SDL_SubmitGPUCommandBuffer failed");
 
   if (data->region_modified) {
     data->texture_valid = true;
@@ -5400,6 +5266,59 @@ static void gpu_get_canvas_size(RenCache *canvas, int *width, int *height) {
   *height = surface->h;
 }
 
+static void gpu_scale_canvas(RenCache *dst, RenCache *src, SDL_ScaleMode mode) {
+  GpuCanvasData *source = src->backend_data;
+  GpuCanvasData *target = dst->backend_data;
+  gpu_submit_canvas_region_command(source);
+  if (!source->device) source->device = gpu_retain_device();
+  if (!target->device) target->device = gpu_retain_device();
+
+  SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(target->device);
+  if (!cmd) gpu_abort("SDL_AcquireGPUCommandBuffer failed");
+  gpu_sync_canvas_texture(source, cmd);
+  gpu_ensure_bridge_texture(target->device, &target->frame,
+    target->frame.surface->w, target->frame.surface->h);
+
+  if (!gpu_ensure_canvas_pipeline(target->device)) gpu_abort("SDLGPU canvas pipeline failed");
+  if (!gpu_canvas_scale_pipeline) {
+    gpu_canvas_scale_pipeline = gpu_create_canvas_graphics_pipeline(
+      target->device, SDL_GetGPUTextureFormatFromPixelFormat(SDL_PIXELFORMAT_BGRA32), false, true
+    );
+    if (!gpu_canvas_scale_pipeline) gpu_abort("SDLGPU canvas scale pipeline failed");
+  }
+  int sw = source->frame.texture_w, sh = source->frame.texture_h;
+  int dw = target->frame.texture_w, dh = target->frame.texture_h;
+  struct {
+    Sint32 size[4], coordinates[4], options[4];
+  } uniforms = {
+    .size = { sw, sh, dw, dh },
+    .coordinates = { (Sint32)(((Sint64)sw << 16) / dw), (Sint32)(((Sint64)sh << 16) / dh) },
+    .options = { mode == SDL_SCALEMODE_LINEAR, !(SDL_HasSSE2() || SDL_HasNEON()), 0, 0 }
+  };
+  for (int i = 0; i < 2; i++) {
+    int step = uniforms.coordinates[i];
+    uniforms.coordinates[2 + i] = mode == SDL_SCALEMODE_LINEAR ? (step + 1) / 2 - 32768 : step / 2;
+  }
+  GpuTextVertexUniforms vertices = {
+    .dst = {0, 0, dw, dh}, .uv = {0, 0, 1, 1}, .target = {dw, dh, 0, 0}
+  };
+  SDL_GPURenderPass *pass = gpu_begin_configured_render_pass(
+    cmd, target->frame.texture, dw, dh, NULL, SDL_GPU_LOADOP_DONT_CARE, (SDL_FColor){0}, false
+  );
+  SDL_BindGPUGraphicsPipeline(pass, gpu_canvas_scale_pipeline);
+  SDL_PushGPUVertexUniformData(cmd, 0, &vertices, sizeof(vertices));
+  SDL_PushGPUFragmentUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+  gpu_bind_fragment_sampler(pass, source->frame.texture, gpu_canvas_sampler);
+  SDL_DrawGPUPrimitives(pass, 6, 1, 0, 0);
+  SDL_EndGPURenderPass(pass);
+  if (!gpu_submit_canvas_work(target->device, cmd)) gpu_abort("SDL_SubmitGPUCommandBuffer failed");
+  target->texture_valid = true;
+  target->surface_valid = false;
+  target->frame.needs_full_upload = false;
+  target->frame.dirty_count = 0;
+  dst->revision++;
+}
+
 static void gpu_ensure_canvas_cpu_surface_for_draw(RenCache *rc, RenSurface *surface) {
   if (rc->window_target || !rc->backend_data)
     return;
@@ -5414,6 +5333,30 @@ static bool gpu_submit_and_wait(SDL_GPUDevice *device, SDL_GPUCommandBuffer *cmd
   bool waited = SDL_WaitForGPUFences(device, true, &fence, 1);
   SDL_ReleaseGPUFence(device, fence);
   return waited;
+}
+
+static bool gpu_submit_canvas_work(SDL_GPUDevice *device, SDL_GPUCommandBuffer *cmd) {
+  /* Canvas-only loops have no swapchain to throttle submissions. Keep several
+   * in flight without letting temporary buffers accumulate without a limit. */
+  SDL_GPUFence **slot = &gpu_canvas_submissions[gpu_canvas_submission_index];
+  if (*slot) {
+    if (!SDL_WaitForGPUFences(device, true, slot, 1)) return false;
+    SDL_ReleaseGPUFence(device, *slot);
+  }
+  *slot = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+  gpu_canvas_submission_index = (gpu_canvas_submission_index + 1) % SDL_arraysize(gpu_canvas_submissions);
+  return *slot != NULL;
+}
+
+static void gpu_drain_canvas_work(SDL_GPUDevice *device) {
+  for (unsigned i = 0; i < SDL_arraysize(gpu_canvas_submissions); i++) {
+    SDL_GPUFence **slot = &gpu_canvas_submissions[i];
+    if (!*slot) continue;
+    if (!SDL_WaitForGPUFences(device, true, slot, 1)) gpu_abort("SDL_WaitForGPUFences failed");
+    SDL_ReleaseGPUFence(device, *slot);
+    *slot = NULL;
+  }
+  gpu_canvas_submission_index = 0;
 }
 
 static bool gpu_surface_is_fully_transparent(SDL_Surface *surface) {
@@ -5629,6 +5572,8 @@ static bool gpu_draw_canvas_to_canvas_native(
   bool owned = false;
   SDL_GPUCommandBuffer *cmd = gpu_canvas_command_buffer(dst_data, &owned);
   gpu_sync_canvas_texture(src_data, cmd);
+  if (!gpu_draw_poly_batch(dst_data->device, cmd, &dst_data->frame))
+    gpu_abort("SDLGPU canvas polygon flush failed");
   gpu_sync_canvas_texture(dst_data, cmd);
   bool drawn = gpu_blit_texture_to_bridge(
     dst_data->device,
@@ -5665,6 +5610,8 @@ static bool gpu_draw_canvas_rect_native(
   SDL_GPUCommandBuffer *cmd = gpu_canvas_command_buffer(data, &owned);
 
   gpu_sync_canvas_texture(data, cmd);
+  if (!gpu_draw_poly_batch(data->device, cmd, &data->frame))
+    gpu_abort("SDLGPU canvas polygon flush failed");
   if (!gpu_flush_canvas_pending_text(data))
     gpu_abort("SDLGPU canvas pending text flush failed");
   bool drawn = gpu_draw_solid_rect_to_bridge(
@@ -5695,6 +5642,8 @@ static bool gpu_draw_canvas_pixels_native(
   SDL_GPUCommandBuffer *cmd = gpu_canvas_command_buffer(data, &owned);
 
   gpu_sync_canvas_texture(data, cmd);
+  if (!gpu_draw_poly_batch(data->device, cmd, &data->frame))
+    gpu_abort("SDLGPU canvas polygon flush failed");
   if (!gpu_flush_canvas_pending_text(data))
     gpu_abort("SDLGPU canvas pending text flush failed");
   bool uploaded = gpu_upload_pixels_to_bridge(
@@ -5728,6 +5677,8 @@ static bool gpu_draw_canvas_text_native(
   SDL_GPUCommandBuffer *cmd = gpu_canvas_command_buffer(data, &owned);
 
   gpu_sync_canvas_texture(data, cmd);
+  if (!gpu_draw_poly_batch(data->device, cmd, &data->frame))
+    gpu_abort("SDLGPU canvas polygon flush failed");
   gpu_ensure_bridge_texture(data->device, &data->frame, surface->surface->w, surface->surface->h);
   if (!data->frame.texture || !gpu_ensure_text_pipeline(data->device)) {
     gpu_cancel_canvas_draw(cmd, owned);
@@ -5825,44 +5776,28 @@ static bool gpu_draw_canvas_text_native(
 static bool gpu_draw_canvas_poly_native(
   RenCache *rc, RenSurface *surface, RenPoint *points, unsigned short npoints, RenColor color
 ) {
-  if (rc->window_target || !surface || !surface->surface)
-    return false;
-  if (npoints < 3)
-    return true;
-
+  if (rc->window_target || !surface || !surface->surface) return false;
+  if (npoints < 3) return true;
   RenRect bounds;
-  if (ren_poly_cbox(points, npoints, &bounds) != 0)
-    return false;
-  if (bounds.width <= 0 || bounds.height <= 0)
-    return true;
-
+  if (ren_poly_cbox(points, npoints, &bounds) != 0) return false;
+  if (bounds.width <= 0 || bounds.height <= 0) return true;
   GpuCanvasData *data = rc->backend_data;
-  if (!data)
-    return false;
-  if (!data->device)
-    data->device = gpu_retain_device();
-
-  int vertex_count = 0;
-  if (!gpu_collect_poly_vertices(&data->frame, surface, points, npoints, color, &vertex_count))
-    return false;
-  if (vertex_count == 0)
-    return true;
-
+  if (!data) return false;
+  if (!data->device) data->device = gpu_retain_device();
   bool owned = false;
   SDL_GPUCommandBuffer *cmd = gpu_canvas_command_buffer(data, &owned);
-
   gpu_sync_canvas_texture(data, cmd);
   if (!gpu_flush_canvas_pending_text(data))
     gpu_abort("SDLGPU canvas pending text flush failed");
-  bool drawn = gpu_draw_poly_vertices_to_bridge(
-    data->device, cmd, &data->frame, surface->surface, data->frame.poly_vertices, vertex_count, bounds, color
-  );
-  if (!drawn) {
+  int before = data->frame.poly_instance_count;
+  if (!gpu_collect_poly_instances(&data->frame, surface, points, npoints, color)) {
     gpu_cancel_canvas_draw(cmd, owned);
     return false;
   }
-
-  gpu_finish_canvas_draw(rc, data, cmd, owned, true);
+  bool modified = data->frame.poly_instance_count > before;
+  if (owned && !gpu_draw_poly_batch(data->device, cmd, &data->frame))
+    gpu_abort("SDLGPU canvas polygon flush failed");
+  gpu_finish_canvas_draw(rc, data, cmd, owned, modified);
   return true;
 }
 
@@ -6208,6 +6143,7 @@ static const RenBackend sdlgpu_backend = {
   .get_canvas_surface = gpu_get_canvas_surface,
   .get_canvas_size = gpu_get_canvas_size,
   .copy_canvas = gpu_copy_canvas,
+  .scale_canvas = gpu_scale_canvas,
   .target_updated = gpu_target_updated,
   .init_atlas = gpu_init_atlas,
 };

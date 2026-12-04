@@ -86,6 +86,7 @@ for dest in SPIRV DXBC DXIL MSL; do
   emit_header resources/glsl/gpu_text_batch.frag.glsl fragment "$dest" gpu_text_batch_frag_"$suffix" src/renderer/shaders/gpu_text_batch.frag."$suffix".h
   emit_header resources/glsl/gpu_canvas.vert.glsl vertex "$dest" gpu_canvas_vert_"$suffix" src/renderer/shaders/gpu_canvas.vert."$suffix".h
   emit_header resources/glsl/gpu_canvas.frag.glsl fragment "$dest" gpu_canvas_frag_"$suffix" src/renderer/shaders/gpu_canvas.frag."$suffix".h
+  emit_header resources/glsl/gpu_canvas_scale.frag.glsl fragment "$dest" gpu_canvas_scale_frag_"$suffix" src/renderer/shaders/gpu_canvas_scale.frag."$suffix".h
   emit_header resources/glsl/gpu_canvas_batch.vert.glsl vertex "$dest" gpu_canvas_batch_vert_"$suffix" src/renderer/shaders/gpu_canvas_batch.vert."$suffix".h
   emit_header resources/glsl/gpu_canvas_batch.frag.glsl fragment "$dest" gpu_canvas_batch_frag_"$suffix" src/renderer/shaders/gpu_canvas_batch.frag."$suffix".h
   emit_header resources/glsl/gpu_rect.vert.glsl vertex "$dest" gpu_rect_vert_"$suffix" src/renderer/shaders/gpu_rect.vert."$suffix".h

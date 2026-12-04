@@ -304,16 +304,6 @@ static void call_core_on_error(lua_State *L, const char *errmsg) {
 SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[]) {
 #ifndef _WIN32
   signal(SIGPIPE, SIG_IGN);
-#else
-  /* Allow console output when called from pragtical.com wrapper.
-   * See: https://stackoverflow.com/q/73987850
-   *      https://stackoverflow.com/q/17111308
-  */
-  if (getenv("PRAGTICAL_COM_WRAP") && AttachConsole(ATTACH_PARENT_PROCESS)) {
-    freopen("CONOUT$", "w", stdout);
-    freopen("CONOUT$", "w", stderr);
-    freopen("CONIN$", "r", stdin);
-  }
 #endif
 
 #ifdef __linux__

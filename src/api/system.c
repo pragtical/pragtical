@@ -13,7 +13,7 @@
 #include "renderer/cache.h"
 #include "renderer/backend.h"
 #include "renderer/window.h"
-#include "arena_allocator.h"
+#include "utils/arena_allocator.h"
 #include "custom_events.h"
 #include "../system_events.h"
 #ifdef _WIN32
@@ -22,7 +22,7 @@
   #include <windows.h>
   #include <dwmapi.h>
   #include <fileapi.h>
-  #include "../utfconv.h"
+  #include "utils/utfconv.h"
   #define fileno _fileno
   #define ftruncate _chsize
 #else
@@ -1607,7 +1607,7 @@ static void dialog_callback(void *userdata, const char * const *filelist, int fi
   }
 }
 
-static SDL_DialogFileFilter *get_dialog_filters(lua_State* L, int index, lxl_arena *A, size_t *n_filters) {
+static SDL_DialogFileFilter *get_dialog_filters(lua_State* L, int index, ApiArena *A, size_t *n_filters) {
   if (index < 0) {
     index += lua_gettop(L) + 1;
   }
@@ -1622,7 +1622,7 @@ static SDL_DialogFileFilter *get_dialog_filters(lua_State* L, int index, lxl_are
     return NULL;
   }
 
-  SDL_DialogFileFilter *filters = lxl_arena_malloc(A, n * sizeof(SDL_DialogFileFilter));
+  SDL_DialogFileFilter *filters = api_arena_malloc(A, n * sizeof(SDL_DialogFileFilter));
 
   for (size_t i = 0; i < n; i++) {
     size_t str_size = 0;
@@ -1632,11 +1632,11 @@ static SDL_DialogFileFilter *get_dialog_filters(lua_State* L, int index, lxl_are
 
     lua_getfield(L, -1, "name");
     tmp = luaL_checklstring(L, -1, &str_size);
-    filters[i].name = lxl_arena_copy(A, tmp, str_size + 1);
+    filters[i].name = api_arena_copy(A, tmp, str_size + 1);
 
     lua_getfield(L, -2, "pattern");
     tmp = luaL_checklstring(L, -1, &str_size);
-    filters[i].pattern = lxl_arena_copy(A, tmp, str_size + 1);
+    filters[i].pattern = api_arena_copy(A, tmp, str_size + 1);
 
     lua_pop(L, 3);
   }
@@ -1653,7 +1653,7 @@ typedef struct {
   char *cancel_label;
 } DialogOptions;
 
-static void get_dialog_options(lua_State* L, int index, SDL_FileDialogType type, lxl_arena *A, DialogOptions *options, SDL_DialogFileFilter **filters, size_t *n_filters) {
+static void get_dialog_options(lua_State* L, int index, SDL_FileDialogType type, ApiArena *A, DialogOptions *options, SDL_DialogFileFilter **filters, size_t *n_filters) {
   if (index < 0) {
     index += lua_gettop(L) + 1;
   }
@@ -1676,19 +1676,19 @@ static void get_dialog_options(lua_State* L, int index, SDL_FileDialogType type,
 
   lua_getfield(L, index, "default_location");
   tmp = luaL_optlstring(L, -1, NULL, &str_size);
-  options->default_location = lxl_arena_copy(A, tmp, str_size + 1);
+  options->default_location = api_arena_copy(A, tmp, str_size + 1);
 
   lua_getfield(L, index, "title");
   tmp = luaL_optlstring(L, -1, NULL, &str_size);
-  options->title = lxl_arena_copy(A, tmp, str_size + 1);
+  options->title = api_arena_copy(A, tmp, str_size + 1);
 
   lua_getfield(L, index, "accept_label");
   tmp = luaL_optlstring(L, -1, NULL, &str_size);
-  options->accept_label = lxl_arena_copy(A, tmp, str_size + 1);
+  options->accept_label = api_arena_copy(A, tmp, str_size + 1);
 
   lua_getfield(L, index, "cancel_label");
   tmp = luaL_optlstring(L, -1, NULL, &str_size);
-  options->cancel_label = lxl_arena_copy(A, tmp, str_size + 1);
+  options->cancel_label = api_arena_copy(A, tmp, str_size + 1);
 
   lua_pop(L, 4);
 
@@ -1716,7 +1716,7 @@ static int open_dialog(lua_State* L, SDL_FileDialogType type) {
   if (!lua_isnoneornil(L, 3)) {
     get_dialog_options(
       L, 3, type,
-      lxl_arena_init(L),
+      api_arena_init(L),
       &options, &arena_filters, &n_filters
     );
   }

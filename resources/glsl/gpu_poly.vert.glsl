@@ -1,19 +1,24 @@
 #version 450
 
-layout(location = 0) in vec2 in_position;
-layout(location = 1) in float in_coverage;
+layout(location = 0) in vec4 in_rect;
+layout(location = 1) in vec4 in_color;
 
-layout(location = 0) out float out_coverage;
+layout(location = 0) out vec4 out_color;
 
 layout(set = 1, binding = 0) uniform VertexUniforms {
   vec4 target;
 } u;
 
 void main() {
+  const vec2 corners[6] = vec2[6](
+    vec2(0, 0), vec2(1, 0), vec2(1, 1),
+    vec2(0, 0), vec2(1, 1), vec2(0, 1)
+  );
+  vec2 position = in_rect.xy + corners[gl_VertexIndex] * in_rect.zw;
   vec2 ndc = vec2(
-    (in_position.x / u.target.x) * 2.0 - 1.0,
-    (in_position.y / u.target.y) * -2.0 + 1.0
+    (position.x / u.target.x) * 2.0 - 1.0,
+    (position.y / u.target.y) * -2.0 + 1.0
   );
   gl_Position = vec4(ndc, 0.0, 1.0);
-  out_coverage = in_coverage;
+  out_color = in_color.bgra;
 }
