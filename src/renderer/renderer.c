@@ -2346,6 +2346,7 @@ typedef struct {
   SDL_Surface *surface;
   SDL_Rect clip;
   uint8_t *destination_pixels;
+  const SDL_PixelFormatDetails *pixel_format;
   int clip_end_x, clip_end_y;
   RenColor color;
   RenGlyphDrawFn glyph_fn;
@@ -2410,8 +2411,11 @@ static void draw_glyph_bitmap(DrawGlyphContext *ctx, RenFont **fonts, RenFont *f
   }
 
   uint8_t* source_pixels = font_surface->pixels;
-  const SDL_PixelFormatDetails* surface_format = SDL_GetPixelFormatDetails(ctx->surface->format);
-  const SDL_PixelFormatDetails* font_surface_format = SDL_GetPixelFormatDetails(font_surface->format);
+  /* Cache the format per text draw, after the native GPU callback has returned. */
+  if (!ctx->pixel_format)
+    ctx->pixel_format = SDL_GetPixelFormatDetails(ctx->surface->format);
+  const SDL_PixelFormatDetails *surface_format = ctx->pixel_format;
+  int source_bytes_per_pixel = ren_glyphformat_bytes_per_pixel(metric->format);
 
   for (int line = metric->y0; line < metric->y1; ++line) {
     int line_start_x = start_x;
@@ -2431,8 +2435,32 @@ static void draw_glyph_bitmap(DrawGlyphContext *ctx, RenFont **fonts, RenFont *f
     }
 
     uint32_t* destination_pixel = (uint32_t*)&(ctx->destination_pixels[ctx->surface->pitch * target_y + line_start_x * surface_format->bytes_per_pixel]);
-    uint8_t* source_pixel = &source_pixels[line * font_surface->pitch + glyph_start * font_surface_format->bytes_per_pixel];
+    uint8_t* source_pixel = &source_pixels[line * font_surface->pitch + glyph_start * source_bytes_per_pixel];
+    uint32_t foreground = (unsigned)ctx->color.r << surface_format->Rshift
+      | (unsigned)ctx->color.g << surface_format->Gshift
+      | (unsigned)ctx->color.b << surface_format->Bshift;
     for (int x = glyph_start; x < glyph_end; ++x) {
+      /* Preserve alpha and the existing rounding for partially covered pixels. */
+      if (metric->format == EGlyphFormatGrayscale) {
+        unsigned coverage = *source_pixel;
+        if (coverage == 0 || (coverage == 255 && ctx->color.a == 255)) {
+          if (coverage)
+            *destination_pixel = (*destination_pixel & surface_format->Amask) | foreground;
+          source_pixel++;
+          destination_pixel++;
+          continue;
+        }
+      } else if (metric->format == EGlyphFormatSubpixel) {
+        unsigned coverage_or = source_pixel[0] | source_pixel[1] | source_pixel[2];
+        unsigned coverage_and = source_pixel[0] & source_pixel[1] & source_pixel[2];
+        if (coverage_or == 0 || (coverage_and == 255 && ctx->color.a == 255)) {
+          if (coverage_or)
+            *destination_pixel = (*destination_pixel & surface_format->Amask) | foreground;
+          source_pixel += 3;
+          destination_pixel++;
+          continue;
+        }
+      }
       uint32_t destination_color = *destination_pixel;
       // the standard way of doing this would be SDL_GetRGBA, but that introduces a performance regression. needs to be investigated
       SDL_Color dst = {
@@ -2728,7 +2756,22 @@ void ren_draw_rect(RenSurface *rs, RenRect rect, RenColor color, bool replace) {
 
   if (color.a == 0xff || replace) {
     uint32_t translated = SDL_MapSurfaceRGBA(surface, color.r, color.g, color.b, color.a);
-    SDL_FillSurfaceRect(surface, &dest_rect, translated);
+    if (SDL_BYTESPERPIXEL(surface->format) == 4 && surface->pixels && !SDL_MUSTLOCK(surface)) {
+      SDL_Rect clip, actual;
+      SDL_GetSurfaceClipRect(surface, &clip);
+      if (!SDL_GetRectIntersection(&dest_rect, &clip, &actual)) return;
+      /* Cached stores suit surfaces that glyph blending reads immediately. */
+      uint8_t *row = (uint8_t *)surface->pixels
+        + (size_t)actual.y * surface->pitch + (size_t)actual.x * 4;
+      /* Snapshot the bounds so pixel writes cannot prevent vectorization. */
+      const int width = actual.w, height = actual.h, pitch = surface->pitch;
+      for (int y = 0; y < height; y++, row += pitch) {
+        uint32_t *pixels = (uint32_t *)row;
+        for (int x = 0; x < width; x++) pixels[x] = translated;
+      }
+    } else {
+      SDL_FillSurfaceRect(surface, &dest_rect, translated);
+    }
   } else {
     // Seems like SDL doesn't handle clipping as we expect when using
     // scaled blitting, so we "clip" manually.
