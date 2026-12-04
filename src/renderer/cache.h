@@ -33,11 +33,10 @@ struct RenCache {
   uint8_t *command_buf;
   size_t command_buf_idx;
   size_t command_buf_size;
-  unsigned cells_buf1[RENCACHE_CELLS_X * RENCACHE_CELLS_Y];
-  unsigned cells_buf2[RENCACHE_CELLS_X * RENCACHE_CELLS_Y];
+  unsigned *cell_buf;
   unsigned *cells_prev;
   unsigned *cells;
-  RenRect rect_buf[RENCACHE_CELLS_X * RENCACHE_CELLS_Y / 2];
+  RenRect *rect_buf;
   bool resize_issue;
   bool invalidated;
   RenRect screen_rect;

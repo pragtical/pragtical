@@ -1,17 +1,18 @@
-#include "lxlauxlib.h"
+#include "helpers.h"
 #include "lauxlib.h"
 #include "../api.h"
+#include "renderer/backend.h"
 #include <math.h>
 
-bool luaXL_checkboolean(lua_State *L, int arg) {
+bool api_check_boolean(lua_State *L, int arg) {
   if (!lua_isboolean(L, arg)) {
     return luaL_typeerror(L, arg, lua_typename(L, LUA_TBOOLEAN));
   }
   return lua_toboolean(L, arg);
 }
 
-bool luaXL_optboolean(lua_State *L, int arg, bool dflt) {
-  return luaL_opt(L, luaXL_checkboolean, arg, dflt);
+bool api_opt_boolean(lua_State *L, int arg, bool dflt) {
+  return luaL_opt(L, api_check_boolean, arg, dflt);
 }
 
 
@@ -62,7 +63,7 @@ static int get_color_value_opt(lua_State *L, int idx, int table_idx, int default
     return color_value_error(L, idx, table_idx);
 }
 
-RenColor luaXL_checkcolor(lua_State *L, int idx, int def) {
+RenColor api_check_color(lua_State *L, int idx, int def) {
   RenColor color;
   if (lua_isnoneornil(L, idx)) {
     return (RenColor) { def, def, def, 255 };
@@ -77,7 +78,7 @@ RenColor luaXL_checkcolor(lua_State *L, int idx, int def) {
 }
 
 
-bool font_retrieve(lua_State *L, RenFont **fonts, int idx) {
+bool api_get_fonts(lua_State *L, RenFont **fonts, int idx) {
   bool is_table;
   memset(fonts, 0, sizeof(RenFont *) * FONT_FALLBACK_MAX);
   if (lua_type(L, idx) != LUA_TTABLE) {
@@ -96,7 +97,7 @@ bool font_retrieve(lua_State *L, RenFont **fonts, int idx) {
   return is_table;
 }
 
-RenTab luaXL_checktab(lua_State *L, int idx) {
+RenTab api_check_tab(lua_State *L, int idx) {
   RenTab tab = {.offset = NAN};
   if (lua_isnoneornil(L, idx)) {
     return tab;
@@ -107,4 +108,19 @@ RenTab luaXL_checktab(lua_State *L, int idx) {
   }
   tab.offset = luaL_checknumber(L, -1);
   return tab;
+}
+
+RenCache *api_push_canvas(lua_State *L, SDL_Surface *surface) {
+  RenCache *canvas = lua_newuserdata(L, sizeof(RenCache));
+  luaL_setmetatable(L, API_TYPE_CANVAS);
+  rencache_init(canvas);
+  canvas->backend->init_canvas(canvas, surface);
+  rencache_begin_frame(canvas);
+  /* Native image storage is not reflected in the small userdata. Advance GC
+   * gradually, without forcing a full collection for every large image. */
+  SDL_Surface *pixels = canvas->rensurface.surface;
+  size_t bytes = (size_t)pixels->pitch * pixels->h;
+  if (bytes >= 64 * 1024 && lua_gc(L, LUA_GCISRUNNING, 0))
+    lua_gc(L, LUA_GCSTEP, (int)(bytes / (128 * 1024)));
+  return canvas;
 }

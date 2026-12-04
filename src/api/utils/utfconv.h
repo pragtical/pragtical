@@ -1,5 +1,5 @@
-#ifndef MBSEC_H
-#define MBSEC_H
+#ifndef API_UTILS_UTFCONV_H
+#define API_UTILS_UTFCONV_H
 
 #if defined(__GNUC__) || defined(__clang__)
 #define UNUSED __attribute__((__unused__))
@@ -18,25 +18,25 @@
 
 #define utfconv_fromutf8(A, str) utfconv_fromlutf8(A, str, -1)
 
-static UNUSED LPWSTR utfconv_fromlutf8(lxl_arena *A, const char *str, int len) {
+static UNUSED LPWSTR utfconv_fromlutf8(ApiArena *A, const char *str, int len) {
   int output_len = MultiByteToWideChar(CP_UTF8, 0, str, len, NULL, 0);
   if (!output_len) return NULL;
-  LPWSTR output = lxl_arena_malloc(A, sizeof(WCHAR) * output_len);
+  LPWSTR output = api_arena_malloc(A, sizeof(WCHAR) * output_len);
   if (!output) return NULL;
   output_len = MultiByteToWideChar(CP_UTF8, 0, str, len, output, output_len);
-  if (!output_len) return (lxl_arena_free(A, output), NULL);
+  if (!output_len) return (api_arena_free(A, output), NULL);
   return output;
 }
 
 #define utfconv_fromwstr(A, str) utfconv_fromlwstr(A, str, -1)
 
-static UNUSED const char *utfconv_fromlwstr(lxl_arena *A, LPWSTR str, int len) {
+static UNUSED const char *utfconv_fromlwstr(ApiArena *A, LPWSTR str, int len) {
   int output_len = WideCharToMultiByte(CP_UTF8, 0, str, len, NULL, 0, NULL, NULL);
   if (!output_len) return NULL;
-  char *output = lxl_arena_malloc(A, sizeof(char) * output_len);
+  char *output = api_arena_malloc(A, sizeof(char) * output_len);
   if (!output) return NULL;
   output_len = WideCharToMultiByte(CP_UTF8, 0, str, len, output, output_len, NULL, NULL);
-  if (!output_len) return (lxl_arena_free(A, output), NULL);
+  if (!output_len) return (api_arena_free(A, output), NULL);
   return (const char *) output;
 }
 

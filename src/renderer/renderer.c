@@ -2749,9 +2749,8 @@ static void raster_span(int y, int count, const FT_Span *spans, void *user) {
   RenPolyParams *param = (RenPolyParams *) user;
   if (y < param->clip.y || y >= param->clip.y + param->clip.h) return;
   for (int i = 0; i < count; i++) {
-    SDL_Rect actual, span = { .x = spans[i].x, .y = y, .w = spans[i].len, .h = 1 };
-    if (span.x > param->clip.x + param->clip.w) break;
-    if (!SDL_GetRectIntersection(&param->clip, &span, &actual)) continue;
+    /* FreeType applies the same integer clip before generating these spans. */
+    SDL_Rect actual = { .x = spans[i].x, .y = y, .w = spans[i].len, .h = 1 };
     if (param->span_fn) {
       param->span_fn(param->userdata, &actual, spans[i].coverage);
       continue;
@@ -2782,7 +2781,9 @@ bool ren_draw_poly_cb(RenSurface *rs, RenPoint *points, unsigned short npoints, 
   SDL_GetSurfaceClipRect(rs->surface, &params.clip);
   FT_Error error = FT_Outline_Render(library, &outline, &(FT_Raster_Params) {
     .target = NULL,
-    .flags = FT_RASTER_FLAG_AA | FT_RASTER_FLAG_DIRECT,
+    .flags = FT_RASTER_FLAG_AA | FT_RASTER_FLAG_DIRECT | FT_RASTER_FLAG_CLIP,
+    .clip_box = { params.clip.x, params.clip.y,
+      params.clip.x + params.clip.w, params.clip.y + params.clip.h },
     .gray_spans = &raster_span,
     .user = &params,
   });

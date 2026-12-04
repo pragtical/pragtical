@@ -3,20 +3,20 @@
 #include <string.h>
 #include <lauxlib.h>
 
-struct lxl_arena {
+struct ApiArena {
   lua_State *L;
   int ref;
 };
 
-lxl_arena *lxl_arena_init(lua_State *L) {
+ApiArena *api_arena_init(lua_State *L) {
   lua_newtable(L);
-  lxl_arena *arena = lua_newuserdata(L, sizeof(lxl_arena));
+  ApiArena *arena = lua_newuserdata(L, sizeof(ApiArena));
   arena->L = L; arena->ref = lua_gettop(L)-1;
   lua_rawseti(L, -2, 1);
   return arena;
 }
 
-void *lxl_arena_malloc(lxl_arena *arena, size_t size) {
+void *api_arena_malloc(ApiArena *arena, size_t size) {
   if (!arena || !arena->L) return NULL;
   if (!lua_istable(arena->L, arena->ref)) luaL_error(arena->L, "invalid arena reference");
   void *data = lua_newuserdata(arena->L, size);
@@ -27,23 +27,23 @@ void *lxl_arena_malloc(lxl_arena *arena, size_t size) {
   return data;
 }
 
-void *lxl_arena_zero(lxl_arena *arena, size_t size) {
-  void *v = lxl_arena_malloc(arena, size);
+void *api_arena_zero(ApiArena *arena, size_t size) {
+  void *v = api_arena_malloc(arena, size);
   return v ? memset(v, 0, size) : NULL;
 }
 
-char *lxl_arena_strdup(lxl_arena *arena, const char *str) {
+char *api_arena_strdup(ApiArena *arena, const char *str) {
   if (!str) return NULL;
-  return lxl_arena_copy(arena, (void *) str, (strlen(str) + 1) * sizeof(char));
+  return api_arena_copy(arena, (void *) str, (strlen(str) + 1) * sizeof(char));
 }
 
-char *lxl_arena_copy(lxl_arena *arena, const void *ptr, size_t len) {
+char *api_arena_copy(ApiArena *arena, const void *ptr, size_t len) {
   if (!ptr) return NULL;
-  char *output = lxl_arena_malloc(arena, sizeof(char) * len);
+  char *output = api_arena_malloc(arena, sizeof(char) * len);
   return output ? memcpy(output, ptr, len) : NULL;
 }
 
-void lxl_arena_free(lxl_arena *arena, void *ptr) {
+void api_arena_free(ApiArena *arena, void *ptr) {
   if (!arena || !arena->L || !ptr) return;
   if (!lua_istable(arena->L, arena->ref)) luaL_error(arena->L, "invalid arena reference");
   lua_pushlightuserdata(arena->L, ptr);

@@ -15,7 +15,7 @@
 #if _WIN32
   #include <windows.h>
   #include <shellapi.h>
-  #include "../utfconv.h"
+  #include "utils/utfconv.h"
 #else
   #include <errno.h>
   #include <fcntl.h>
@@ -25,7 +25,7 @@
   #include <unistd.h>
 #endif
 
-#include "../arena_allocator.h"
+#include "utils/arena_allocator.h"
 
 #define READ_BUF_SIZE 2048
 #define PROCESS_TERM_TRIES 3
@@ -684,15 +684,15 @@ static SDL_Environment *build_environment(lua_State *L, int options_idx) {
   return NULL;
 }
 
-static const char **build_args_from_table(lua_State *L, lxl_arena *A, int idx) {
+static const char **build_args_from_table(lua_State *L, ApiArena *A, int idx) {
   int len = luaL_len(L, idx);
-  const char **args = lxl_arena_zero(A, sizeof(char *) * (len + 1));
+  const char **args = api_arena_zero(A, sizeof(char *) * (len + 1));
   if (!args)
     return NULL;
 
   for (int i = 0; i < len; ++i) {
     lua_rawgeti(L, idx, i + 1);
-    args[i] = lxl_arena_strdup(A, luaL_checkstring(L, -1));
+    args[i] = api_arena_strdup(A, luaL_checkstring(L, -1));
     lua_pop(L, 1);
     if (!args[i])
       return NULL;
@@ -702,7 +702,7 @@ static const char **build_args_from_table(lua_State *L, lxl_arena *A, int idx) {
 }
 
 #ifdef _WIN32
-static const char **build_args_from_cmdline(lua_State *L, lxl_arena *A, const char *commandline) {
+static const char **build_args_from_cmdline(lua_State *L, ApiArena *A, const char *commandline) {
   int argc = 0;
   LPWSTR wide = utfconv_utf8towc(commandline);
   LPWSTR *argv = NULL;
@@ -721,7 +721,7 @@ static const char **build_args_from_cmdline(lua_State *L, lxl_arena *A, const ch
     return NULL;
   }
 
-  args = lxl_arena_zero(A, sizeof(char *) * (argc + 1));
+  args = api_arena_zero(A, sizeof(char *) * (argc + 1));
   if (!args) {
     LocalFree(argv);
     return NULL;
@@ -1071,7 +1071,7 @@ static int process_start(lua_State *L) {
   SDL_IOStream *native_streams[3] = { NULL, NULL, NULL };
   long native_pid = 0;
 #endif
-  lxl_arena *A = lxl_arena_init(L);
+  ApiArena *A = api_arena_init(L);
 
   lua_settop(L, 3);
   if (!lua_istable(L, 1) && !lua_isstring(L, 1))
@@ -1095,9 +1095,9 @@ static int process_start(lua_State *L) {
 #ifdef _WIN32
     args = build_args_from_cmdline(L, A, commandline);
 #else
-    args = lxl_arena_zero(A, sizeof(char *) * 2);
+    args = api_arena_zero(A, sizeof(char *) * 2);
     if (args) {
-      args[0] = lxl_arena_strdup(A, commandline);
+      args[0] = api_arena_strdup(A, commandline);
       args[1] = NULL;
     }
 #endif

@@ -7,7 +7,7 @@
 #include "renderer/renderer.h"
 #include "renderer/cache.h"
 #include "renderer/window.h"
-#include "utils/lxlauxlib.h"
+#include "utils/helpers.h"
 
 // a reference index to a table that stores fonts during a render cycle
 int RENDERER_FONT_REF = LUA_NOREF;
@@ -116,7 +116,7 @@ static int f_font_load(lua_State *L) {
 
 static int f_font_copy(lua_State *L) {
   RenFont* fonts[FONT_FALLBACK_MAX];
-  bool table = font_retrieve(L, fonts, 1);
+  bool table = api_get_fonts(L, fonts, 1);
   float size = lua_gettop(L) >= 2 ? luaL_checknumber(L, 2) : ren_font_group_get_height(fonts);
   int style = -1;
   int ligatures = -1;
@@ -167,7 +167,7 @@ static int f_font_group(lua_State* L) {
 
 static int f_font_get_path(lua_State *L) {
   RenFont* fonts[FONT_FALLBACK_MAX];
-  bool table = font_retrieve(L, fonts, 1);
+  bool table = api_get_fonts(L, fonts, 1);
 
   if (table) {
     lua_newtable(L);
@@ -182,7 +182,7 @@ static int f_font_get_path(lua_State *L) {
 }
 
 static int f_font_set_tab_size(lua_State *L) {
-  RenFont* fonts[FONT_FALLBACK_MAX]; font_retrieve(L, fonts, 1);
+  RenFont* fonts[FONT_FALLBACK_MAX]; api_get_fonts(L, fonts, 1);
   int n = luaL_checknumber(L, 2);
   ren_font_group_set_tab_size(fonts, n);
   return 0;
@@ -197,29 +197,29 @@ static int f_font_gc(lua_State *L) {
 }
 
 static int f_font_get_width(lua_State *L) {
-  RenFont* fonts[FONT_FALLBACK_MAX]; font_retrieve(L, fonts, 1);
+  RenFont* fonts[FONT_FALLBACK_MAX]; api_get_fonts(L, fonts, 1);
   size_t len;
   const char *text = luaL_checklstring(L, 2, &len);
-  RenTab tab = luaXL_checktab(L, 3);
+  RenTab tab = api_check_tab(L, 3);
 
   lua_pushnumber(L, ren_font_group_get_width(fonts, text, len, tab, NULL));
   return 1;
 }
 
 static int f_font_get_height(lua_State *L) {
-  RenFont* fonts[FONT_FALLBACK_MAX]; font_retrieve(L, fonts, 1);
+  RenFont* fonts[FONT_FALLBACK_MAX]; api_get_fonts(L, fonts, 1);
   lua_pushnumber(L, ren_font_group_get_height(fonts));
   return 1;
 }
 
 static int f_font_get_size(lua_State *L) {
-  RenFont* fonts[FONT_FALLBACK_MAX]; font_retrieve(L, fonts, 1);
+  RenFont* fonts[FONT_FALLBACK_MAX]; api_get_fonts(L, fonts, 1);
   lua_pushnumber(L, ren_font_group_get_size(fonts));
   return 1;
 }
 
 static int f_font_set_size(lua_State *L) {
-  RenFont* fonts[FONT_FALLBACK_MAX]; font_retrieve(L, fonts, 1);
+  RenFont* fonts[FONT_FALLBACK_MAX]; api_get_fonts(L, fonts, 1);
   float size = luaL_checknumber(L, 2);
   ren_font_group_set_size(fonts, size);
   return 0;
@@ -234,7 +234,7 @@ static int f_font_get_metadata(lua_State *L) {
     filenames[0] = luaL_checkstring(L, 1);
   } else {
     RenFont* fonts[FONT_FALLBACK_MAX];
-    table = font_retrieve(L, fonts, 1);
+    table = api_get_fonts(L, fonts, 1);
     if (table)
       lua_newtable(L);
     for (int i = 0; i < FONT_FALLBACK_MAX && fonts[i]; ++i) {
@@ -402,7 +402,7 @@ static int f_draw_rect(lua_State *L) {
   lua_Number w = luaL_checknumber(L, 3);
   lua_Number h = luaL_checknumber(L, 4);
   RenRect rect = rect_to_grid(x, y, w, h);
-  RenColor color = luaXL_checkcolor(L, 5, 255);
+  RenColor color = api_check_color(L, 5, 255);
   RenWindow *window = ren_get_target_window();
   if (!window) {
     return luaL_error(L, "no target window found");
@@ -445,7 +445,7 @@ static int f_draw_poly(lua_State *L) {
   }
 
   luaL_checktype(L, 1, LUA_TTABLE);
-  RenColor color = luaXL_checkcolor(L, 2, 255);
+  RenColor color = api_check_color(L, 2, 255);
   lua_settop(L, 2);
 
   luaL_checkstack(L, 3, "not enough stack slots for polygon");
@@ -507,7 +507,7 @@ static int f_draw_poly(lua_State *L) {
 
 static int f_draw_text(lua_State *L) {
   RenFont* fonts[FONT_FALLBACK_MAX];
-  font_retrieve(L, fonts, 1);
+  api_get_fonts(L, fonts, 1);
 
 #ifndef LUA_JITLIBNAME
   // stores a reference to this font to the reference table
@@ -527,8 +527,8 @@ static int f_draw_text(lua_State *L) {
   const char *text = luaL_checklstring(L, 2, &len);
   double x = luaL_checknumber(L, 3);
   double y = luaL_checknumber(L, 4);
-  RenColor color = luaXL_checkcolor(L, 5, 255);
-  RenTab tab = luaXL_checktab(L, 6);
+  RenColor color = api_check_color(L, 5, 255);
+  RenTab tab = api_check_tab(L, 6);
   RenWindow *window = ren_get_target_window();
   if (!window) {
     return luaL_error(L, "no target window found");
@@ -609,11 +609,7 @@ static int f_to_canvas(lua_State *L) {
     SDL_BlitSurface(rs.surface, &rect, dst, NULL);
   }
 
-  RenCache *canvas = lua_newuserdata(L, sizeof(RenCache));
-  luaL_setmetatable(L, API_TYPE_CANVAS);
-  rencache_init(canvas);
-  canvas->backend->init_canvas(canvas, dst);
-  rencache_begin_frame(canvas);
+  api_push_canvas(L, dst);
 
   return 1;
 }

@@ -40,6 +40,7 @@ struct RenBackend {
   SDL_Surface *(*get_canvas_surface)(RenCache *canvas);
   void (*get_canvas_size)(RenCache *canvas, int *width, int *height);
   void (*copy_canvas)(RenCache *dst, RenCache *src, int x, int y, bool blend);
+  void (*scale_canvas)(RenCache *dst, RenCache *src, SDL_ScaleMode mode);
   void (*target_updated)(RenCache *cache, RenRect *rects, int count);
   void (*init_atlas)(RenAtlas *atlas);
 };

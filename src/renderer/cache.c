@@ -192,8 +192,6 @@ void rencache_init(RenCache *rc) {
   rc->command_buf = NULL;
   rc->command_buf_idx = 0;
   rc->command_buf_size = 0;
-  rc->cells_prev = rc->cells_buf1;
-  rc->cells = rc->cells_buf2;
   rc->invalidated = true;
 }
 
@@ -203,6 +201,8 @@ void rencache_uninit(RenCache *rc) {
     if (rc->command_buf)
       SDL_free(rc->command_buf);
     SDL_free(rc->previous_command_buf);
+    SDL_free(rc->cell_buf);
+    SDL_free(rc->rect_buf);
     rencache_init(rc);
   }
 }
@@ -520,6 +520,15 @@ void rencache_end_frame(RenCache *ren_cache) {
   int width = ceil(ren_cache->screen_rect.width / RENCACHE_CELL_SIZE);
   int height = ceil(ren_cache->screen_rect.height / RENCACHE_CELL_SIZE);
   bool oversized = width > RENCACHE_CELLS_X || height > RENCACHE_CELLS_Y;
+  /* Read-only canvases need no dirty-grid storage. In particular, don't put
+   * hundreds of kilobytes into each temporary canvas's Lua userdata. */
+  if (!ren_cache->rect_buf) {
+    ren_cache->rect_buf = SDL_malloc(sizeof(RenRect) * RENCACHE_CELLS_X * RENCACHE_CELLS_Y / 2);
+    if (!ren_cache->rect_buf) {
+      fprintf(stderr, "Error allocating render cache rectangles\n");
+      exit(1);
+    }
+  }
   bool force_full = false;
   bool prefer_full = ren_cache->window_target && ren_cache->backend->use_full_frame_regions &&
     ren_cache->backend->use_full_frame_regions(ren_cache, &force_full);
@@ -533,6 +542,16 @@ void rencache_end_frame(RenCache *ren_cache) {
     if (compare_commands && !ren_cache->invalidated) changes = command_changes(ren_cache);
   }
   bool hash_cells = !oversized && changes == COMMANDS_SPARSE;
+  if (hash_cells && !ren_cache->cell_buf) {
+    size_t count = RENCACHE_CELLS_X * RENCACHE_CELLS_Y;
+    ren_cache->cell_buf = SDL_calloc(count * 2, sizeof(unsigned));
+    if (!ren_cache->cell_buf) {
+      fprintf(stderr, "Error allocating render cache grid\n");
+      exit(1);
+    }
+    ren_cache->cells = ren_cache->cell_buf;
+    ren_cache->cells_prev = ren_cache->cell_buf + count;
+  }
   if (hash_cells) {
     for (int y = 0; y < height; y++)
       for (int x = 0; x < width; x++) ren_cache->cells[cell_idx(x, y)] = HASH_INITIAL;
