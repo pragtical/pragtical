@@ -28,6 +28,9 @@ local TEXT_SUFFIX_LIMIT = 4096
 local TABLE_BORDER = math.max(style.divider_size, 1)
 local TABLE_CELL_PADDING_X = style.padding.x
 local TABLE_CELL_PADDING_Y = math.max(common.round(style.padding.y / 2), 1)
+local TABLE_CJK = regex.compile("^[\\p{Han}\\p{Hiragana}\\p{Katakana}\\p{Hangul}]")
+local TABLE_OPEN_PUNCTUATION = regex.compile("^[\\p{Ps}\\p{Pi}]")
+local TABLE_CLOSE_PUNCTUATION = regex.compile("^[\\p{Pe}\\p{Pf}、。，．！？：；％…]")
 local CODE_FENCE_ALIASES = {
   bash = "sh",
   caddyfile = "caddyfile",
@@ -1829,7 +1832,58 @@ local function get_inline_image(entry, max_height)
   return image, scaled_width, scaled_height
 end
 
-local function tokenize_segments(self, segments, fontset, base_color, accent_color, yield_state)
+---Split table text at natural breaks without separating grapheme clusters.
+local function table_tokens(tokens, yield_state)
+  local result = {}
+  local previous
+  local function can_break(char)
+    return not previous or (
+      (regex.find(TABLE_CJK, previous) or regex.find(TABLE_CJK, char))
+      and not regex.find(TABLE_OPEN_PUNCTUATION, previous)
+      and not regex.find(TABLE_CLOSE_PUNCTUATION, char)
+    )
+  end
+  for _, token in ipairs(tokens) do
+    maybe_yield_parser(yield_state)
+    if token.type or token.is_space then
+      token.break_before = true
+      result[#result + 1] = token
+      previous = nil
+    elseif not token.text:find("[\128-\255]") then
+      token.break_before = can_break(token.text:sub(1, 1))
+      result[#result + 1] = token
+      previous = token.text:sub(-1)
+    else
+      local start, pos = 1, 1
+      local break_before
+      for char in common.utf8_graphemes(token.text) do
+        maybe_yield_parser(yield_state)
+        local boundary = can_break(char)
+        if pos == 1 then
+          break_before = boundary
+        elseif boundary then
+          result[#result + 1] = common.merge(token, {
+            text = token.text:sub(start, pos - 1), break_before = break_before
+          })
+          start, break_before = pos, true
+        end
+        previous = char
+        pos = pos + #char
+      end
+      result[#result + 1] = common.merge(token, {
+        text = token.text:sub(start), break_before = break_before
+      })
+    end
+  end
+  return result
+end
+
+local function token_width(token)
+  if not token.width then token.width = token.font:get_width(token.text) end
+  return token.width
+end
+
+local function tokenize_segments(self, segments, fontset, base_color, accent_color, yield_state, table_cell)
   local tokens = {}
 
   local function add_token(segment, text, is_space)
@@ -1896,7 +1950,8 @@ local function tokenize_segments(self, segments, fontset, base_color, accent_col
       color = color,
       background = background,
       url = segment.url,
-      is_space = is_space
+      is_space = is_space,
+      preserve_space = table_cell and segment.kind == "code" and is_space
     }
   end
 
@@ -1909,7 +1964,7 @@ local function tokenize_segments(self, segments, fontset, base_color, accent_col
     elseif segment.kind == "image" then
       add_token(segment, segment.alt, false)
       goto continue
-    elseif segment.kind == "code" then
+    elseif segment.kind == "code" and not table_cell then
       add_token(segment, segment.text, false)
       goto continue
     end
@@ -1931,13 +1986,35 @@ local function tokenize_segments(self, segments, fontset, base_color, accent_col
     ::continue::
   end
 
-  return tokens
+  return table_cell and table_tokens(tokens, yield_state) or tokens
 end
 
-local function append_line(lines, line, max_width)
-  while line.fragments[#line.fragments] and line.fragments[#line.fragments].is_space do
-    line.width = line.width - line.fragments[#line.fragments].width
+local function append_line(lines, line, max_width, table_cell)
+  local separator = ""
+  while line.fragments[#line.fragments] and line.fragments[#line.fragments].is_space
+    and not line.fragments[#line.fragments].preserve_space
+  do
+    local fragment = line.fragments[#line.fragments]
+    line.width = line.width - fragment.width
+    if table_cell then separator = fragment.text .. separator end
     table.remove(line.fragments)
+  end
+
+  if table_cell then
+    local fragments = {}
+    for _, fragment in ipairs(line.fragments) do
+      local previous = fragments[#fragments]
+      if previous and fragment.text and previous.text
+        and previous.font == fragment.font and previous.color == fragment.color
+        and previous.background == fragment.background and previous.url == fragment.url
+      then
+        previous.text = previous.text .. fragment.text
+        previous.width = previous.width + fragment.width
+      else
+        fragments[#fragments + 1] = common.merge(fragment)
+      end
+    end
+    line.fragments = fragments
   end
 
   if #line.fragments == 0 then
@@ -1949,7 +2026,8 @@ local function append_line(lines, line, max_width)
     indent = line.indent,
     width = math.max(line.width - line.indent, 0),
     height = height,
-    fragments = line.fragments
+    fragments = line.fragments,
+    separator = line.separator
   }
 
   return {
@@ -1959,11 +2037,11 @@ local function append_line(lines, line, max_width)
     default_font_height = line.default_font_height,
     next_indent = line.next_indent,
     fragments = {}
-  }, math.max(max_width, line.width)
+  }, math.max(max_width, line.width), separator
 end
 
-local function layout_text_lines(self, segments, fontset, base_color, accent_color, max_width, first_indent, next_indent, yield_state)
-  local tokens = tokenize_segments(self, segments, fontset, base_color, accent_color, yield_state)
+local function layout_text_lines(self, segments, fontset, base_color, accent_color, max_width, first_indent, next_indent, yield_state, table_cell)
+  local tokens = tokenize_segments(self, segments, fontset, base_color, accent_color, yield_state, table_cell)
   local lines = {}
   local used_width = 0
   local line = {
@@ -1975,24 +2053,41 @@ local function layout_text_lines(self, segments, fontset, base_color, accent_col
     fragments = {}
   }
 
-  for _, token in ipairs(tokens) do
+  for index, token in ipairs(tokens) do
     maybe_yield_parser(yield_state)
 
     if token.type == "linebreak" then
-      line, used_width = append_line(lines, line, used_width)
+      line, used_width = append_line(lines, line, used_width, table_cell)
+      if table_cell then line.separator = "\n" end
       goto continue
-    elseif token.type ~= "image" then
-      token.width = token.font:get_width(token.text)
     end
-    if token.is_space and #line.fragments == 0 then
+    local width = token_width(token)
+    if token.is_space and not token.preserve_space and #line.fragments == 0 then
+      if line.separator then line.separator = line.separator .. token.text end
       goto continue
     end
 
-    if not token.is_space and #line.fragments > 0 and line.width + token.width > max_width then
-      line, used_width = append_line(lines, line, used_width)
-    elseif token.is_space and line.width + token.width > max_width then
-      line, used_width = append_line(lines, line, used_width)
-      goto continue
+    local break_before = not table_cell or token.break_before
+    if table_cell and break_before and not token.is_space then
+      -- Formatting changes do not create a break inside a word.
+      for next_index = index + 1, #tokens do
+        local following = tokens[next_index]
+        if following.break_before then break end
+        width = width + token_width(following)
+      end
+    end
+    if not token.is_space and break_before and #line.fragments > 0 and line.width + width > max_width then
+      local separator
+      line, used_width, separator = append_line(lines, line, used_width, table_cell)
+      if table_cell then line.separator = separator end
+    elseif token.is_space and #line.fragments > 0 and line.width + width > max_width then
+      local separator
+      line, used_width, separator = append_line(lines, line, used_width, table_cell)
+      if table_cell then line.separator = separator end
+      if not token.preserve_space then
+        if table_cell then line.separator = line.separator .. token.text end
+        goto continue
+      end
     end
 
     line.fragments[#line.fragments + 1] = token
@@ -2007,7 +2102,7 @@ local function layout_text_lines(self, segments, fontset, base_color, accent_col
   end
 
   if #line.fragments > 0 or #lines == 0 then
-    line, used_width = append_line(lines, line, used_width)
+    line, used_width = append_line(lines, line, used_width, table_cell)
   end
 
   return lines, math.max(used_width, next_indent)
@@ -2033,9 +2128,11 @@ local function add_text_line(commands, x, y, line)
     type = "text",
     x = x + line.indent,
     y = y,
+    width = line.width,
     height = line.height,
     links = links,
-    fragments = line.fragments
+    fragments = line.fragments,
+    separator = line.separator
   }
 end
 
@@ -2147,21 +2244,31 @@ local function add_code_block(commands, y, lines, font, info, max_width, x_offse
 end
 
 local function measure_segments(self, segments, fontset, base_color, accent_color, yield_state)
-  local tokens = tokenize_segments(self, segments, fontset, base_color, accent_color, yield_state)
+  local tokens = tokenize_segments(self, segments, fontset, base_color, accent_color, yield_state, true)
   local min_width = 0
   local preferred_width = 0
+  local run_width, line_width = 0, 0
 
   for _, token in ipairs(tokens) do
     maybe_yield_parser(yield_state)
 
-    local width = token.type == "image" and token.width or token.font:get_width(token.text)
-    preferred_width = preferred_width + width
-    if token.type ~= "linebreak" and not token.is_space then
-      min_width = math.max(min_width, width)
+    if token.break_before then
+      min_width = math.max(min_width, run_width)
+      run_width = 0
+    end
+    if token.type == "linebreak" then
+      preferred_width = math.max(preferred_width, line_width)
+      line_width = 0
+    else
+      local width = token_width(token)
+      line_width = line_width + width
+      if not token.is_space or token.preserve_space then
+        run_width = run_width + width
+      end
     end
   end
 
-  return min_width, preferred_width
+  return math.max(min_width, run_width), math.max(preferred_width, line_width)
 end
 
 local function measure_table_cell(self, cell, fontset, base_color, accent_color, yield_state)
@@ -2176,8 +2283,8 @@ local function measure_table_cell(self, cell, fontset, base_color, accent_color,
     local message = entry.status == "loading"
       and ("Loading image: " .. label)
       or ("Image unavailable: " .. label)
-    local fallback_width = fontset.normal:get_width(message)
-    return fallback_width, fallback_width
+    return measure_segments(self, {{ kind = "italic", text = message }},
+      fontset, base_color, accent_color, yield_state)
   end
 
   return measure_segments(self, cell.segments, fontset, base_color, accent_color, yield_state)
@@ -2189,7 +2296,7 @@ local function compute_table_column_widths(self, block, body_fontset, header_fon
   local minimums = {}
   local preferreds = {}
   local available = max_width - TABLE_BORDER * (columns + 1) - TABLE_CELL_PADDING_X * 2 * columns
-  available = math.max(available, columns)
+  available = math.max(math.floor(available), columns)
 
   for col = 1, columns do
     maybe_yield_parser(yield_state)
@@ -2216,8 +2323,8 @@ local function compute_table_column_widths(self, block, body_fontset, header_fon
       min_width = math.max(min_width, cell_min)
       preferred_width = math.max(preferred_width, cell_preferred)
     end
-    minimums[col] = min_width
-    preferreds[col] = math.max(preferred_width, min_width)
+    minimums[col] = math.max(1, math.ceil(min_width))
+    preferreds[col] = math.max(preferred_width, minimums[col])
   end
 
   local minimum_total = 0
@@ -2228,18 +2335,7 @@ local function compute_table_column_widths(self, block, body_fontset, header_fon
   end
 
   if minimum_total >= available then
-    local remaining = available
-    for col = 1, columns do
-      widths[col] = math.max(1, math.floor(available * (minimums[col] / minimum_total)))
-      remaining = remaining - widths[col]
-    end
-    local col = 1
-    while remaining > 0 do
-      widths[col] = widths[col] + 1
-      remaining = remaining - 1
-      col = col % columns + 1
-    end
-    return widths
+    return minimums
   end
 
   for col = 1, columns do
@@ -2287,7 +2383,12 @@ local function add_table_block(self, commands, y, block, body_fontset, accent_co
     bold = body_fontset.bold,
     italic = body_fontset.bold_italic,
     bold_italic = body_fontset.bold_italic,
-    code = body_fontset.code
+    code = body_fontset.code,
+    strikethrough = body_fontset.bold_strikethrough,
+    bold_strikethrough = body_fontset.bold_strikethrough,
+    italic_strikethrough = body_fontset.bold_italic_strikethrough,
+    bold_italic_strikethrough = body_fontset.bold_italic_strikethrough,
+    code_strikethrough = body_fontset.code_strikethrough
   }
   local column_widths = compute_table_column_widths(
     self,
@@ -2364,7 +2465,8 @@ local function add_table_block(self, commands, y, block, body_fontset, accent_co
             math.max(column_widths[col], 1),
             0,
             0,
-            yield_state
+            yield_state,
+            true
           )
           local content_height = 0
           for _, line in ipairs(lines) do
@@ -2386,7 +2488,8 @@ local function add_table_block(self, commands, y, block, body_fontset, accent_co
           math.max(column_widths[col], 1),
           0,
           0,
-          yield_state
+          yield_state,
+          true
         )
         local content_height = 0
         for _, line in ipairs(lines) do
@@ -2988,8 +3091,15 @@ local function collect_selectable_lines(self)
         local line_text = command_text(command)
         if line_text ~= "" then
           if #text > 0 then
-            text[#text + 1] = "\n"
-            position = position + 1
+            local separator = command.separator or "\n"
+            text[#text + 1] = separator
+            position = position + #separator
+          end
+          if not command.width then
+            command.width = 0
+            for _, fragment in ipairs(command.fragments) do
+              command.width = command.width + fragment.width
+            end
           end
           lines[#lines + 1] = {
             command = command,
@@ -3057,7 +3167,7 @@ local function nearest_text_position(command, line, x)
   local cursor_x = 0
   for _, fragment in ipairs(command.fragments or {}) do
     local text = fragment.text or ""
-    for char in common.utf8_chars(text) do
+    for char in common.utf8_graphemes(text) do
       local next_x = cursor_x + measure_fragment_prefix(command, fragment, char, cursor_x)
       if relative_x < cursor_x + (next_x - cursor_x) / 2 then
         return position
@@ -4465,26 +4575,31 @@ function MarkdownView:get_text_position_at(x, y)
   local content_x = x - ox - style.padding.x
   local content_y = y - oy - style.padding.y
   local closest = lines[1]
-  local closest_distance = math.huge
+  local closest_y, closest_x = math.huge, math.huge
 
   for _, line in ipairs(lines) do
     local command = line.command
+    local distance_y
     if content_y >= command.y and content_y < command.y + command.height then
+      distance_y = -1 -- Prefer lines containing y over adjacent row boundaries.
+    elseif content_y < command.y then
+      distance_y = command.y - content_y
+    else
+      distance_y = content_y - (command.y + command.height)
+    end
+    local distance_x = math.max(command.x - content_x, content_x - command.x - command.width, 0)
+    if distance_y < 0 and distance_x == 0 then
       return nearest_text_position(command, line, content_x)
     end
-
-    local distance
-    if content_y < command.y then
-      distance = command.y - content_y
-    else
-      distance = content_y - (command.y + command.height)
-    end
-    if distance < closest_distance then
+    if distance_y < closest_y or (distance_y == closest_y and distance_x < closest_x) then
       closest = line
-      closest_distance = distance
+      closest_y, closest_x = distance_y, distance_x
     end
   end
 
+  if closest_y < 0 then
+    return nearest_text_position(closest.command, closest, content_x)
+  end
   if content_y < closest.command.y then
     return closest.start
   end
