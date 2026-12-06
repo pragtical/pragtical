@@ -969,6 +969,13 @@ settings.add("Markdown Preview",
         {"Top", "top"},
         {"Left", "left"}
       }
+    },
+    {
+      label = "Follow Cursor",
+      description = "Scroll the preview to the line the document's cursor is on.",
+      path = "markdown_preview_follow_cursor",
+      type = settings.type.TOGGLE,
+      default = true
     }
   }
 )

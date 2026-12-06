@@ -173,6 +173,12 @@ end
 
 function MarkdownView:__tostring() return "MarkdownView" end
 
+---Fence languages, as written in lower case, mapped to the file extension
+---whose grammar colours them. A plugin may add to it or change an entry,
+---such as sending `php` to a grammar for PHP without an opening tag.
+---@type table<string, string>
+MarkdownView.code_fence_aliases = CODE_FENCE_ALIASES
+
 MarkdownView.resolve_color = resolve_color
 
 MarkdownView.context = "session"
@@ -226,10 +232,15 @@ local function normalize_source_text(text)
   return (text or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
 end
 
+local function count_line_breaks(text)
+  return select(2, text:gsub("\n", "\n"))
+end
+
 local function set_source_text(self, text)
   text = normalize_source_text(text)
   self._text_chunks = { text }
   self._text_length = #text
+  self._text_line_breaks = count_line_breaks(text)
   self._text_suffix = text:sub(-TEXT_SUFFIX_LIMIT)
   rawset(self, "text", text)
   return text
@@ -243,6 +254,7 @@ local function append_source_text(self, text)
   self._text_chunks = self._text_chunks or {}
   self._text_chunks[#self._text_chunks + 1] = text
   self._text_length = (self._text_length or 0) + #text
+  self._text_line_breaks = (self._text_line_breaks or 0) + count_line_breaks(text)
   self._text_suffix = ((self._text_suffix or "") .. text):sub(-TEXT_SUFFIX_LIMIT)
   rawset(self, "text", nil)
 end
@@ -940,7 +952,11 @@ local function resolve_code_fence_syntax(info)
     end
   end
 
-  CODE_FENCE_SYNTAX_CACHE[language] = resolved
+  -- Only a found grammar is kept, so one from a language plugin that loads
+  -- after the first lookup still applies.
+  if resolved ~= syntax.plain_text_syntax then
+    CODE_FENCE_SYNTAX_CACHE[language] = resolved
+  end
   return resolved
 end
 
@@ -1375,9 +1391,27 @@ extract_single_image = function(segments)
   end
 end
 
-local function parse_blocks_from_lines(lines, state, allow_frontmatter)
+---@param lines string[]
+---@param state table
+---@param allow_frontmatter boolean
+---@param first_source_line? integer The source line of `lines[1]`. When given,
+---each block records the source line it starts on as `source_line`. Nested
+---blocks parse slices of their parent, so they leave it out.
+local function parse_blocks_from_lines(lines, state, allow_frontmatter, first_source_line)
   local blocks = {}
   local i = 1
+
+  -- Every branch of the loop below ends in `goto continue`, so the blocks a
+  -- pass added are stamped at the start of the next pass and after the loop.
+  local pass_first_line, pass_first_block = 1, 1
+  local function record_source_lines()
+    if first_source_line then
+      for block_index = pass_first_block, #blocks do
+        blocks[block_index].source_line = first_source_line + pass_first_line - 1
+      end
+    end
+    pass_first_line, pass_first_block = i, #blocks + 1
+  end
 
   if allow_frontmatter then
     local frontmatter, next_index = parse_frontmatter(lines)
@@ -1396,6 +1430,7 @@ local function parse_blocks_from_lines(lines, state, allow_frontmatter)
 
   while i <= #lines do
     maybe_yield_parser(state)
+    record_source_lines()
 
     local line = lines[i]
 
@@ -1682,6 +1717,7 @@ local function parse_blocks_from_lines(lines, state, allow_frontmatter)
 
     ::continue::
   end
+  record_source_lines()
 
   return blocks
 end
@@ -1782,7 +1818,7 @@ local function parse_document(text, opts)
     yieldable = opts.yieldable and can_yield_parser(),
     next_yield_time = system.get_time() + PARSE_YIELD_INTERVAL
   }
-  local blocks = parse_blocks_from_lines(split_lines(text), state, true)
+  local blocks = parse_blocks_from_lines(split_lines(text), state, true, 1)
   local footnotes = {
     definitions = state.footnote_definitions,
     numbers = {},
@@ -2509,12 +2545,15 @@ local function add_table_block(self, commands, y, block, body_fontset, accent_co
   return y + table_height + BLOCK_SPACING, total_width
 end
 
-render_blocks = function(self, commands, y, blocks, width, x_offset, fonts, accent_color, anchors, yield_state)
+render_blocks = function(self, commands, y, blocks, width, x_offset, fonts, accent_color, anchors, yield_state, block_offsets)
   local content_width = 0
   x_offset = x_offset or 0
 
   for _, block in ipairs(blocks) do
     maybe_yield_parser(yield_state)
+    if block_offsets then
+      block_offsets[block] = y
+    end
 
     local available_width = math.max(width - x_offset, 1)
     if block.type == "heading" then
@@ -3132,6 +3171,7 @@ function MarkdownView:new(source, title)
   self.title = title
   self._text_chunks = { "" }
   self._text_length = 0
+  self._text_line_breaks = 0
   self._text_suffix = ""
   rawset(self, "text", "")
   self.blocks = {}
@@ -3248,7 +3288,8 @@ local function combine_visible_layout(layout, partial_layout)
     height = math.max(layout.height or 0, partial_layout.height or 0),
     content_width = math.max(layout.content_width or 0, partial_layout.content_width or 0),
     commands = commands,
-    anchors = layout.anchors or {}
+    anchors = layout.anchors or {},
+    block_offsets = layout.block_offsets
   }
 end
 
@@ -3380,7 +3421,8 @@ local function empty_layout(width)
     height = 0,
     content_width = 0,
     commands = {},
-    anchors = {}
+    anchors = {},
+    block_offsets = {}
   }
 end
 
@@ -3740,10 +3782,40 @@ function MarkdownView:get_text()
   return materialized
 end
 
+---Rewrites Markdown before it is parsed, such as swapping a diagram fence for
+---an image of the diagram. Receives the text and the view showing it, and
+---returns the new text, or nil to leave it unchanged. The new text must keep
+---every line where it was, so that source lines stay true; a transform that
+---changes the number of lines is ignored and logged. The view keeps the
+---original text: `get_text` never returns transformed Markdown.
+---@alias core.markdownview.source_transform fun(text: string, view: core.markdownview): string?
+
+---Transforms applied in order to Markdown before it is parsed.
+---@type core.markdownview.source_transform[]
+MarkdownView.source_transforms = {}
+
+local function apply_source_transforms(self, text)
+  local line_breaks
+  for _, transform in ipairs(MarkdownView.source_transforms) do
+    local ok, transformed = pcall(transform, text, self)
+    if not ok then
+      core.error("Markdown source transform failed: %s", transformed)
+    elseif type(transformed) == "string" then
+      line_breaks = line_breaks or count_line_breaks(text)
+      if count_line_breaks(transformed) == line_breaks then
+        text = transformed
+      else
+        core.error("Markdown source transform changed the number of lines; ignored")
+      end
+    end
+  end
+  return text
+end
+
 ---Replaces the preview text and reparses the markdown document.
 ---@param text string?
 function MarkdownView:set_text(text)
-  text = set_source_text(self, text)
+  text = apply_source_transforms(self, set_source_text(self, text))
   preserve_visible_layout(self)
   self.partial_text = nil
   self.partial_layout = nil
@@ -3874,7 +3946,9 @@ local function append_layout_blocks(self, blocks)
     0,
     fonts,
     COLOR_ACCENT,
-    layout.anchors
+    layout.anchors,
+    nil,
+    layout.block_offsets
   )
   layout.height = next_y > 0 and (next_y - BLOCK_SPACING) or 0
   layout.content_width = math.max(layout.content_width, content_width)
@@ -3915,6 +3989,7 @@ function MarkdownView:append_text(text)
     return false
   end
 
+  local first_source_line = (self._text_line_breaks or 0) + 1
   append_source_text(self, text)
   local had_footnotes_block = self.blocks[#self.blocks]
     and self.blocks[#self.blocks].type == "footnotes"
@@ -3925,7 +4000,12 @@ function MarkdownView:append_text(text)
     references = self.references,
     footnote_definitions = self.footnotes.definitions
   }
-  local blocks = parse_blocks_from_lines(split_lines(text), state, existing_length == 0)
+  local blocks = parse_blocks_from_lines(
+    split_lines(apply_source_transforms(self, text)),
+    state,
+    existing_length == 0,
+    first_source_line
+  )
   prepare_blocks(blocks, self.references, self.footnotes, state)
   append_blocks(self.blocks, blocks)
 
@@ -4089,6 +4169,27 @@ function MarkdownView:start_remote_image_download(entry)
   })
 end
 
+---Finds the local file for an image address, such as one a source transform
+---wrote for a rendered diagram. Receives the address and the view showing
+---it, and returns an absolute path, or nil to let the next resolver or the
+---view's own rules handle it.
+---@alias core.markdownview.image_resolver fun(url: string, view: core.markdownview): string?
+
+---Resolvers tried in order before the view's own image rules.
+---@type core.markdownview.image_resolver[]
+MarkdownView.image_resolvers = {}
+
+local function resolve_image_with_plugins(self, url)
+  for _, resolve in ipairs(MarkdownView.image_resolvers) do
+    local ok, path = pcall(resolve, url, self)
+    if not ok then
+      core.error("Markdown image resolver failed: %s", path)
+    elseif type(path) == "string" then
+      return path
+    end
+  end
+end
+
 ---Returns an image cache entry for the given markdown image block.
 ---@param block table
 ---@return table
@@ -4104,6 +4205,12 @@ function MarkdownView:ensure_image_entry(block)
     status = "idle"
   }
   self.image_cache[block.url] = entry
+
+  local resolved_path = resolve_image_with_plugins(self, block.url)
+  if resolved_path then
+    self:load_image_from_path(entry, resolved_path)
+    return entry
+  end
 
   local project_target = self:resolve_project_link(block.url)
   if project_target then
@@ -4216,11 +4323,14 @@ function MarkdownView:ensure_layout()
     core.add_background_thread(function()
       local commands = {}
       local anchors = {}
+      local block_offsets = {}
       local yield_state = {
         yieldable = can_yield_parser(),
         next_yield_time = system.get_time() + PARSE_YIELD_INTERVAL
       }
-      local y, content_width = render_blocks(self, commands, 0, blocks, width, 0, fonts, COLOR_ACCENT, anchors, yield_state)
+      local y, content_width = render_blocks(
+        self, commands, 0, blocks, width, 0, fonts, COLOR_ACCENT, anchors, yield_state, block_offsets
+      )
       if self._layout_generation ~= generation
         or self.blocks ~= blocks
         or self.references ~= references
@@ -4233,7 +4343,8 @@ function MarkdownView:ensure_layout()
         height = y > 0 and (y - BLOCK_SPACING) or 0,
         content_width = content_width,
         commands = commands,
-        anchors = anchors
+        anchors = anchors,
+        block_offsets = block_offsets
       }
       restore_preserved_scroll(self)
       self.partial_layout = nil
@@ -4254,14 +4365,18 @@ function MarkdownView:ensure_layout()
   local accent_color = COLOR_ACCENT
   local commands = {}
   local anchors = {}
-  local y, content_width = render_blocks(self, commands, 0, self.blocks, width, 0, fonts, accent_color, anchors)
+  local block_offsets = {}
+  local y, content_width = render_blocks(
+    self, commands, 0, self.blocks, width, 0, fonts, accent_color, anchors, nil, block_offsets
+  )
 
   self.layout = {
     width = width,
     height = y > 0 and (y - BLOCK_SPACING) or 0,
     content_width = content_width,
     commands = commands,
-    anchors = anchors
+    anchors = anchors,
+    block_offsets = block_offsets
   }
   restore_preserved_scroll(self)
   self.partial_layout = nil
@@ -4294,6 +4409,89 @@ function MarkdownView:ensure_partial_layout()
 
   self.partial_layout = build_partial_layout(self, layout, self.partial_text)
   return self.partial_layout
+end
+
+---Returns a reader of top-level block offsets for the current layout, or nil
+---when the layout was not built from the current blocks.
+local function read_block_offsets(self, layout)
+  local blocks = self.blocks
+  if layout.virtualized then
+    local metrics = self.virtual_metrics
+    if not metrics or metrics.blocks ~= blocks then
+      return nil
+    end
+    return function(index)
+      return ensure_virtual_offset(metrics, index)
+    end
+  end
+
+  local block_offsets = layout.block_offsets
+  if not block_offsets then
+    return nil
+  end
+  return function(index)
+    return block_offsets[blocks[index]]
+  end
+end
+
+---Finds the last top-level block that starts at or before a source line.
+---@return integer? index Nil when the line comes before every block.
+local function find_block_for_source_line(blocks, line)
+  local low, high, found = 1, #blocks, nil
+  while low <= high do
+    local middle = math.floor((low + high) / 2)
+    local source_line = blocks[middle].source_line
+    -- Generated blocks, such as footnotes, have no source line and close
+    -- the document, so they count as coming after every line.
+    if source_line and source_line <= line then
+      found = middle
+      low = middle + 1
+    else
+      high = middle - 1
+    end
+  end
+  return found
+end
+
+---Returns where a source line sits in the current layout, measured from the
+---top of the rendered content. A line inside a block is placed in proportion
+---between that block's offset and the next one, so a line halfway through a
+---long code fence lands halfway down the rendered fence.
+---@param line integer A line of the Markdown source.
+---@return number? offset Nil while parsing or before a layout is built.
+function MarkdownView:get_source_line_offset(line)
+  local layout = self.layout
+  local blocks = self.blocks
+  if self.parsing or not layout or #blocks == 0 then
+    return nil
+  end
+
+  local offset_of = read_block_offsets(self, layout)
+  if not offset_of then
+    return nil
+  end
+
+  local index = find_block_for_source_line(blocks, line)
+  if not index then
+    return offset_of(1)
+  end
+
+  local block_offset = offset_of(index)
+  if not block_offset then
+    return nil
+  end
+
+  local next_block = blocks[index + 1]
+  local next_offset = next_block and offset_of(index + 1) or layout.height
+  local next_line = next_block and next_block.source_line
+    or ((self._text_line_breaks or 0) + 2)
+  local block_line = blocks[index].source_line
+  if not next_offset or next_line <= block_line then
+    return block_offset
+  end
+
+  local progress = math.min((line - block_line) / (next_line - block_line), 1)
+  return block_offset + progress * (next_offset - block_offset)
 end
 
 ---@return number
@@ -4734,10 +4932,40 @@ function MarkdownView:on_mouse_left()
 end
 
 ---Refreshes the preview when the bound document changes.
+-- The cursor's block sits a third of the way down the preview, so the reader
+-- sees a little of what came before it and more of what follows.
+local FOLLOW_VIEWPORT_FRACTION = 1 / 3
+
+---Scrolls a linked preview to the line the document's cursor is on. It acts
+---only when the cursor line or the layout changes, so a reader who scrolls
+---the preview by hand is left alone until the author moves or types.
+local function follow_linked_cursor(self)
+  if not (self.linked_doc and config.markdown_preview_follow_cursor) then
+    return
+  end
+
+  local line = self.linked_doc:get_selection()
+  local layout = self.layout
+  if line == self.followed_line and layout == self.followed_layout then
+    return
+  end
+
+  local offset = self:get_source_line_offset(line)
+  if not offset then
+    return
+  end
+  self.followed_line, self.followed_layout = line, layout
+  self.scroll.to.y = math.max(
+    style.padding.y + offset - self.size.y * FOLLOW_VIEWPORT_FRACTION,
+    0
+  )
+end
+
 function MarkdownView:update()
   if self.linked_doc and self.linked_doc:get_change_id() ~= self.last_doc_change_id then
     self:refresh_from_doc()
   end
+  follow_linked_cursor(self)
   MarkdownView.super.update(self)
 end
 

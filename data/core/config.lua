@@ -59,6 +59,13 @@ config.images_background_mode = "grid"
 ---@type config.markdownpreviewmode
 config.markdown_preview_mode = "right"
 
+---Whether a markdown preview opened by `markdown-view:preview` scrolls to
+---the line the document's cursor is on.
+---
+---Defaults to true.
+---@type boolean
+config.markdown_preview_follow_cursor = true
+
 ---The color used for the background of transparent images when the
 ---background mode is set to solid.
 ---
