@@ -1677,6 +1677,146 @@ local lua_var = 1
     test.ok(view:get_scrollable_size() > 0)
   end)
 
+  test.test("keeps oversized table cells inside their columns", function()
+    local action = "向下滚动看今日指标、逾期告警、7日双柱图"
+    local script = "「『今日待办』展示今日订单、出租率和逾期告警，近7日趋势柱状图和热门车在窄屏下完整展示不裁切。」"
+    local url = "https://example.com/api/v2/orders/management/very_long_segment_123456"
+    for _, width in ipairs { 180, 760, 1400 } do
+      local view = MarkdownView("| Time | Action | Script |\n| --- | --- | --- |\n"
+        .. "| 08:50 | " .. action .. " | " .. script .. " |\n"
+        .. "| 09:40 | `" .. url .. "` | Next column text |\n"
+        .. "| 10:00 | a**very_long_token**with_no_break_points | Mixed styles |")
+      view.size.x, view.size.y = width, 300
+      local layout = view:ensure_layout()
+      local dividers = {}
+      local border = math.max(style.divider_size, 1)
+      for _, draw in ipairs(layout.commands) do
+        if draw.type == "rect" and draw.width == border and draw.height > border then
+          dividers[#dividers + 1] = draw.x
+        end
+      end
+      table.sort(dividers)
+      test.equal(#dividers, 4)
+      for _, draw in ipairs(layout.commands) do
+        if draw.type == "text" then
+          local col = 1
+          while col < 3 and draw.x >= dividers[col + 1] do col = col + 1 end
+          local right = draw.x
+          for _, fragment in ipairs(draw.fragments) do
+            right = right + fragment.font:get_width(fragment.text)
+          end
+          test.ok(draw.x >= dividers[col] + border)
+          test.ok(right <= dividers[col + 1], "text crosses a table divider")
+        end
+      end
+      test.ok(layout.content_width >= dividers[4] + border)
+      if width == 180 then
+        test.ok(layout.content_width > layout.width)
+        test.ok(view:get_h_scrollable_size() > view.size.x)
+      end
+      view.selection_anchor, view.selection_cursor = 1, #view.text + 1
+      local copied = view:get_selected_text()
+      test.contains(copied, action)
+      test.contains(copied, script)
+      test.contains(copied, url)
+      test.contains(copied, "avery_long_tokenwith_no_break_points")
+    end
+  end)
+
+  test.test("wraps table text naturally without changing copied text", function()
+    local samples = {
+      { string.rep("「甲乙丙丁戊己庚辛壬癸」、", 6) },
+      { "`one  two three  four five six seven eight nine ten`",
+        "one  two three  four five six seven eight nine ten" },
+      { string.rep("甲乙**丙丁**戊己é👩‍💻", 5), string.rep("甲乙丙丁戊己é👩‍💻", 5) },
+      { "[" .. string.rep("中文链接标签", 8) .. "](https://example.com)",
+        string.rep("中文链接标签", 8), "https://example.com" }
+    }
+    for _, sample in ipairs(samples) do
+      local view = MarkdownView("| Header | B |\n| --- | --- |\n| " .. sample[1] .. " | |")
+      view.size.x, view.size.y = 180, 400
+      local commands = {}
+      for _, draw in ipairs(view:ensure_layout().commands) do
+        if draw.type == "text" and #draw.fragments > 0 then
+          commands[#commands + 1] = draw
+        end
+      end
+      test.ok(#commands > 3, "table cell did not wrap")
+      local first, last = commands[3], commands[#commands]
+      local last_width = 0
+      for _, fragment in ipairs(last.fragments) do last_width = last_width + fragment.width end
+      local ox, oy = view:get_content_offset()
+      view.selection_anchor = view:get_text_position_at(
+        ox + style.padding.x + first.x, oy + style.padding.y + first.y + first.height / 2)
+      view.selection_cursor = view:get_text_position_at(
+        ox + style.padding.x + last.x + last_width + 1,
+        oy + style.padding.y + last.y + last.height / 2)
+      test.equal(view:get_selected_text(), sample[2] or sample[1])
+      if sample[3] then
+        for i = 3, #commands do
+          local draw = commands[i]
+          local link = draw.links[1]
+          test.equal(view:get_link_at(ox + style.padding.x + link.x + link.width / 2,
+            oy + style.padding.y + link.y + link.height / 2), sample[3])
+        end
+      end
+      if not sample[2] then
+        for i = 3, #commands do
+          test.equal(#commands[i].fragments, 1, "CJK drawing should be coalesced per line")
+          local text = commands[i].fragments[1].text
+          test.not_ok(text:match("^」") or text:match("^、") or text:match("「$"))
+        end
+      end
+    end
+  end)
+
+  test.test("preserves strikethrough styles in table headers", function()
+    for _, case in ipairs {
+      { "~~Title~~", "bold_strikethrough" },
+      { "~~**Title**~~", "bold_strikethrough" },
+      { "~~*Title*~~", "bold_italic_strikethrough" },
+      { "~~***Title***~~", "bold_italic_strikethrough" },
+      { "~~`Title`~~", "code_strikethrough" }
+    } do
+      local view = MarkdownView("| " .. case[1] .. " | Value |\n| --- | --- |\n| Test | 123 |")
+      view.size.x, view.size.y = 420, 240
+      local found
+      for _, draw in ipairs(view:ensure_layout().commands) do
+        for _, fragment in ipairs(draw.fragments or {}) do
+          if fragment.text == "Title" then
+            test.equal(fragment.font, view:get_font_cache().body[case[2]])
+            found = true
+          end
+        end
+      end
+      test.ok(found)
+    end
+  end)
+
+  test.test("selects text in each table column after scrolling", function()
+    local view = MarkdownView("| A | B | C |\n| :--- | :---: | ---: |\n| Alpha | Beta | Gamma |")
+    view.size.x, view.size.y = 420, 240
+    local layout = view:ensure_layout()
+    for _, scroll in ipairs { 0, 30 } do
+      view.scroll.x, view.scroll.to.x = scroll, scroll
+      local ox, oy = view:get_content_offset()
+      for _, draw in ipairs(layout.commands) do
+        local text = draw.fragments and draw.fragments[1].text
+        if text == "Alpha" or text == "Beta" or text == "Gamma" then
+          local x = ox + style.padding.x + draw.x
+          local y = oy + style.padding.y + draw.y + draw.height / 2
+          local width = draw.fragments[1].font:get_width(text)
+          view:on_mouse_pressed("left", x, y, 1)
+          view:on_mouse_moved(x + width + 1, y, width + 1, 0)
+          view:on_mouse_released("left", x + width + 1, y)
+          test.equal(view:get_selected_text(), text)
+          view.selection_anchor, view.selection_cursor = view.selection_cursor, view.selection_anchor
+          test.equal(view:get_selected_text(), text)
+        end
+      end
+    end
+  end)
+
   test.test("renders task list markers as checkboxes", function()
     local view = MarkdownView([[
 - [ ] Open task
