@@ -1071,8 +1071,11 @@ parse_inline = function(text, references, opts, footnotes)
       push_segment("linebreak", "")
       i = i + 1
     elseif char == "\\" then
-      if i < #text then
-        push_segment(style_kind(opts), text:sub(i + 1, i + 1))
+      -- CommonMark lets a backslash escape only ASCII punctuation; before
+      -- anything else it is literal, so names like App\Http\Kernel keep it.
+      local escaped = text:sub(i + 1, i + 1)
+      if escaped:match("^%p$") then
+        push_segment(style_kind(opts), escaped)
         i = i + 2
       else
         push_segment(style_kind(opts), char)
