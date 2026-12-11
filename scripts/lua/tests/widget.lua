@@ -1132,6 +1132,9 @@ test.describe("TextBox cursor", function()
       core.set_active_view(root:get_focus_target())
       core.root_view:update()
       test.ok(input.active)
+      test.equal(input.border.color, style.text)
+      core.on_event("keypressed", "left")
+      core.root_view:update()
       test.equal(input.border.color, style.caret)
       test.equal(activations, 1)
       for _ = 1, 5 do core.root_view:update() end
@@ -1494,4 +1497,509 @@ test.describe("owned widget dialogs", function()
       test.not_ok(standalone.floating_visible)
     end)
   end
+end)
+
+test.describe("widget keyboard navigation", function()
+  local keymap = require "core.keymap"
+  local CheckBox = require "widget.checkbox"
+  local Toggle = require "widget.toggle"
+  local ToggleButton = require "widget.togglebutton"
+  local FoldingBook = require "widget.foldingbook"
+  local WidgetList = require "widget.widgetlist"
+
+  test.before_each(function(c)
+    c.root, c.active = core.root_view, core.active_view
+    c.last, c.next = core.last_active_view, core.next_active_view
+    c.transitions, c.modkeys = config.transitions, keymap.modkeys
+    c.redraw, c.clip, c.draw_rect = core.redraw, core.clip_rect_stack, renderer.draw_rect
+    core.root_view = RootView()
+    core.root_view.root_node.is_primary_node = true
+    core.root_view.size.x, core.root_view.size.y = 1000, 750
+    core.active_view = core.root_view.root_node.active_view
+    core.next_active_view = nil
+    keymap.modkeys = {}
+    config.transitions = false
+    c.roots = {}
+    core.on_event("mousemoved", -10, -10, 1, 0)
+  end)
+
+  test.after_each(function(c)
+    for _, view in ipairs(core.root_view:floating_snapshot()) do view:destroy() end
+    for _, root in ipairs(c.roots) do root:destroy() end
+    core.root_view, core.active_view = c.root, c.active
+    core.last_active_view, core.next_active_view = c.last, c.next
+    config.transitions, keymap.modkeys = c.transitions, c.modkeys
+    core.redraw, core.clip_rect_stack = c.redraw, c.clip
+    renderer.draw_rect = c.draw_rect
+  end)
+
+  local function press(key, shift)
+    keymap.modkeys.shift = shift or nil
+    local handled = core.on_event("keypressed", key)
+    keymap.modkeys.shift = nil
+    test.ok(handled, "unhandled key: " .. key)
+  end
+
+  test.it("shows focus cues for keyboard navigation and clears them for pointer input", function(c)
+    local root = root_widget(c)
+    local button = Button(root, "Button")
+    local checkbox = CheckBox(root, "Check")
+    checkbox:set_position(0, 70)
+    core.root_view.root_node:add_view(root)
+    core.root_view:update()
+    button:set_focus()
+    test.ok(button.has_focus)
+    test.not_ok(button:is_focus_visible())
+    local colors = {}
+    renderer.draw_rect = function(_, _, _, _, color) colors[#colors + 1] = color end
+    button:draw_border()
+    test.equal(colors[1], style.text)
+    press("tab")
+    test.ok(Widget.get_focused() == checkbox)
+    test.ok(checkbox:is_focus_visible())
+    colors = {}
+    checkbox:draw_focus()
+    test.equal(#colors, 4)
+    -- Redraw/hover refreshes must not change the input source.
+    core.on_event("mousemoved", -10, -10, 0, 0)
+    test.ok(checkbox:is_focus_visible())
+    core.on_event("mousemoved", -11, -10, -1, 0)
+    test.ok(checkbox.has_focus)
+    test.not_ok(checkbox:is_focus_visible())
+    colors = {}
+    checkbox:draw_focus()
+    test.equal(#colors, 0)
+    press("space")
+    test.ok(checkbox:is_checked())
+    test.ok(checkbox:is_focus_visible())
+    core.on_event("mousewheel", -1, 0)
+    test.not_ok(checkbox:is_focus_visible())
+    press("tab")
+    test.ok(button:is_focus_visible())
+    colors = {}
+    button:draw_border()
+    test.equal(colors[1], style.caret)
+    local x, y = button.position.x + 5, button.position.y + 5
+    core.on_event("mousepressed", "left", x, y, 1)
+    core.on_event("mousereleased", "left", x, y)
+    test.ok(button.has_focus)
+    test.not_ok(button:is_focus_visible())
+    colors = {}
+    button:draw_border()
+    test.equal(colors[1], style.text)
+  end)
+
+  test.it("traverses logical children, skips decorations and hidden controls, and wraps", function(c)
+    local root = root_widget(c)
+    Label(root, "Decoration")
+    local first = Button(root, "First")
+    local group = Widget(root)
+    group:set_size(400, 200)
+    local second = TextBox(group, "text")
+    local hidden = Button(group, "Hidden")
+    hidden:hide()
+    local third = Button(root, "Third")
+    third.zindex = 100
+    root:update()
+    core.set_active_view(root)
+    press("tab"); test.equal(Widget.get_focused(), first)
+    press("tab"); test.equal(core.active_view, second.textview)
+    press("tab"); test.equal(Widget.get_focused(), third)
+    press("tab"); test.equal(Widget.get_focused(), first)
+    press("tab", true); test.equal(Widget.get_focused(), third)
+    second:set_focus()
+    second:hide()
+    test.ok(Widget.get_focused() == third)
+    test.equal(type(second.set_focus), "function")
+    core.set_active_view(require("core.docview")(require("core.doc")()))
+    test.is_nil(Widget.get_focused())
+  end)
+
+  test.it("moves focus to neighbours outside a hidden subtree, falling back backwards", function(c)
+    local root = root_widget(c)
+    local first, previous = Button(root, "First"), Button(root, "Previous")
+    local group = Widget(root)
+    group:set_size(300, 160)
+    local input, next_input = TextBox(group, "Input"), TextBox(group, "Next")
+    local last = Button(root, "Last")
+    root:update()
+    core.set_active_view(root)
+    press("tab")
+    input:set_focus()
+    input:hide()
+    test.ok(Widget.get_focused() == next_input)
+    test.ok(next_input:is_focus_visible())
+    group:hide()
+    test.ok(Widget.get_focused() == last)
+    last:hide()
+    test.ok(Widget.get_focused() == previous)
+    root:remove_child(previous)
+    test.ok(Widget.get_focused() == first)
+    first:hide()
+    test.ok(core.active_view == root)
+  end)
+
+  test.it("reaches file and directory pickers, including editable paths, in focus order", function(c)
+    local FilePicker = require "widget.filepicker"
+    local root = root_widget(c)
+    local first = Button(root, "First")
+    local picker = FilePicker(root, "/tmp")
+    local last = Button(root, "Last")
+    local opened = 0
+    function picker:show_picker() opened = opened + 1 end
+    for _, mode in ipairs { FilePicker.mode.FILE, FilePicker.mode.DIRECTORY } do
+      picker:set_mode(mode)
+      picker:set_editable(false)
+      root:update(); first:set_focus(); press("tab")
+      test.ok(Widget.get_focused() == picker)
+      press("return"); press("space")
+      press("tab"); test.ok(Widget.get_focused() == last)
+      picker:set_editable(true)
+      root:update(); first:set_focus(); press("tab")
+      test.ok(Widget.get_focused() == picker.textbox)
+      core.on_event("textinput", " path with spaces")
+      press("tab"); test.ok(Widget.get_focused() == picker.button)
+      press("return")
+      press("tab"); test.ok(Widget.get_focused() == last)
+      press("tab", true); test.ok(Widget.get_focused() == picker.button)
+      press("tab", true); test.ok(Widget.get_focused() == picker.textbox)
+    end
+    test.equal(opened, 6)
+  end)
+
+  test.it("keeps a list's host active for context-menu predicates and commands", function(c)
+    local ContextMenu = require "core.contextmenu"
+    local Host = Widget:extend()
+    local view = Host(nil, false)
+    c.roots[#c.roots + 1] = view
+    local list = ListBox(view)
+    list:set_position(20, 20)
+    list:set_size(400, 200)
+    list:add_row({"First"})
+    list:add_row({"Second"})
+    local menu = ContextMenu()
+    menu:register(Host, {{text = "Action", command = function() end}})
+    function view:on_mouse_pressed(button, x, y, clicks)
+      local handled = Host.super.on_mouse_pressed(self, button, x, y, clicks)
+      if button == "right" then return menu:on_mouse_pressed(button, x, y, clicks) or handled end
+      return handled
+    end
+    view:show()
+    core.root_view.root_node:add_view(view)
+    for _ = 1, 3 do core.root_view:update() end
+    local x, y = list:get_content_offset()
+    x = x + list.border.width + 10
+    y = y + list.border.width + list.rows[1].y + list.rows[1].h / 2
+    core.on_event("mousemoved", x, y, 0, 0)
+    core.on_event("mousepressed", "right", x, y, 1)
+    core.on_event("mousereleased", "right", x, y)
+    test.ok(menu.show_context_menu)
+    test.ok(core.active_view == view)
+    test.ok(Widget.get_focused() == list)
+    test.equal(list:get_selected(), 1)
+    test.ok(menu.source_view == view)
+    menu:hide()
+    press("down")
+    test.equal(list:get_selected(), 2)
+    test.ok(core.active_view == view)
+  end)
+
+  test.it("activates controls without synthesizing mouse gestures or changing text editing", function(c)
+    local root = root_widget(c)
+    local button, checkbox = Button(root, "Action"), CheckBox(root, "Check")
+    local toggle, togglebutton = Toggle(root, "Switch"), ToggleButton(root)
+    local number, text = NumberBox(root, 3, 0, 10, 2), TextBox(root, "hello")
+    local clicks = 0
+    function button:on_click() clicks = clicks + 1 end
+    root:update()
+    button:set_focus(); press("return"); press("space")
+    test.equal(clicks, 2); test.is_nil(root.mouse_press)
+    checkbox:set_focus(); press("space"); test.ok(checkbox:is_checked())
+    toggle:set_focus(); press("space"); test.ok(toggle:is_toggled())
+    togglebutton:set_focus(); press("space"); test.ok(togglebutton:is_toggled())
+    number.textbox:set_focus(); press("up"); test.equal(number:get_value(), 5)
+    press("down"); test.equal(number:get_value(), 3)
+    press("tab"); test.equal(Widget.get_focused(), text)
+    text.textview.doc:set_selection(1, 6)
+    core.on_event("textinput", "!")
+    test.equal(text:get_text(), "hello!")
+    press("left")
+    local _, col = text.textview.doc:get_selection()
+    test.equal(col, 6)
+    press("tab"); test.equal(Widget.get_focused(), button)
+  end)
+
+  test.it("switches notebook tabs and navigates only expanded folding panes", function(c)
+    local root = root_widget(c)
+    local book = NoteBook(root)
+    book:set_size(500, 300)
+    local one, two = book:add_pane("one", "One"), book:add_pane("two", "Two")
+    local a, b = Button(one, "A"), Button(two, "B")
+    root:update()
+    book.panes[1].tab:set_focus()
+    press("right"); test.equal(book.active_pane.name, "two")
+    press("tab"); test.equal(Widget.get_focused(), b)
+    press("tab"); test.equal(Widget.get_focused(), book.panes[2].tab)
+    press("left"); press("tab"); test.equal(Widget.get_focused(), a)
+    local folds = FoldingBook(one)
+    folds:set_size(400, 180)
+    local pane = folds:add_pane("section", "Section")
+    local inside = Button(pane, "Inside")
+    root:update()
+    folds.panes[1].tab:set_focus(); press("right"); root:update()
+    press("tab"); test.equal(Widget.get_focused(), inside)
+    folds:toggle_pane("section", false)
+    test.equal(Widget.get_focused(), folds.panes[1].tab)
+    root:update(); press("tab")
+    test.ok(Widget.get_focused() ~= inside)
+  end)
+
+  test.it("reaches virtual offscreen rows and recovers when the row is filtered out", function(c)
+    local root = root_widget(c)
+    local list = WidgetList(root)
+    list:set_size(300, 90)
+    for idx = 1, 30 do
+      list:add_item(idx, function(row) row.control = Button(row, "Row " .. idx) end, "row " .. idx)
+    end
+    root:update()
+    test.not_ok(list.items[30].row.visible)
+    list.items[1].row.control:set_focus()
+    for _ = 1, 29 do press("tab") end
+    local control = list.items[30].row.control
+    test.equal(Widget.get_focused(), control)
+    test.ok(list.items[30].row.visible)
+    test.ok(list.scroll.y > 0)
+    test.ok(control.position.y + control.size.y <= list.position.y + list.size.y + 1)
+    list:filter(function(data) return data < 3 end)
+    root:update()
+    test.ok(Widget.get_focused() == list.items[2].row.control)
+    press("tab")
+    test.ok(list:owns_view(Widget.get_focused()))
+  end)
+
+  test.it("browses list and tree rows, reveals selections, and activates separately", function(c)
+    local root = root_widget(c)
+    local list = ListBox(root)
+    list:set_size(250, 90)
+    for idx = 1, 30 do list:add_row({"Row " .. idx}, idx) end
+    local activated
+    function list:on_row_click(_, data) activated = data end
+    root:update(); list:set_focus(); press("down")
+    test.equal(list:get_selected(), 1); test.is_nil(activated)
+    press("end"); test.equal(list:get_selected(), 30); test.ok(list.scroll.y > 0)
+    press("return"); test.equal(activated, 30)
+    press("pageup"); test.ok(list:get_selected() < 30)
+    list:filter("Row 2"); press("home"); test.equal(list:get_selected(), 1)
+    local clicked, opened
+    function list:on_row_click(_, data) clicked = data end
+    function list:on_row_activate(_, data) opened = data end
+    local x, y = list:get_content_offset()
+    x = x + list.border.width + 5
+    y = y + list.border.width + list.rows[1].y + list.rows[1].h / 2
+    list:on_mouse_pressed("left", x, y, 1)
+    list:on_mouse_released("left", x, y)
+    test.equal(clicked, list:get_row_data(1)); test.is_nil(opened)
+    list:on_mouse_pressed("left", x, y, 2)
+    test.is_nil(opened)
+    list:on_mouse_released("left", x, y)
+    test.equal(opened, clicked)
+    opened = nil
+    press("keypad enter"); test.equal(opened, clicked)
+    opened = nil
+    list:on_mouse_pressed("right", x, y, 2)
+    list:on_mouse_released("right", x, y)
+    test.is_nil(opened)
+    local tree = TreeList(root)
+    tree:set_size(250, 90)
+    local item = {name = "parent", label = "Parent", childs = {{name = "child", label = "Child"}}}
+    tree:add_item(item)
+    root:update(); tree:set_focus(); press("down"); press("right")
+    test.ok(item.expanded); press("down"); test.equal(tree.selected_item, item.childs[1])
+    press("home"); press("left"); test.not_ok(item.expanded)
+  end)
+
+  test.it("confirms dropdowns on Tab and cancels on Escape inside modal forms", function(c)
+    local dialog = Dialog("Form")
+    c.roots[#c.roots + 1] = dialog
+    dialog:set_floating(true, {modal = true, focus = "show"})
+    local box = SelectBox(dialog.panel)
+    local next_button = Button(dialog.panel, "Next")
+    for idx = 1, 10 do box:add_option("Choice " .. idx, idx) end
+    box:set_selected(10)
+    dialog:show(); core.root_view:update(); box:set_focus()
+    press("space"); test.equal(Widget.get_focused(), box.list)
+    press("up"); press("escape")
+    test.equal(box:get_selected(), 10); test.equal(Widget.get_focused(), box)
+    press("return"); press("home"); press("down"); press("tab")
+    test.equal(box:get_selected(), 1)
+    test.equal(Widget.get_focused(), next_button)
+  end)
+
+  test.it("edits the selected color channel while keeping notation fields as Tab stops", function(c)
+    local root = root_widget(c)
+    local picker = ColorPicker(root, {80, 100, 120, 255})
+    root:update(); picker:set_focus()
+    local hue = picker.hue_pos
+    press("right"); test.equal(picker.hue_pos, hue + 1)
+    press("down"); local saturation = picker.saturation_pos
+    press("left"); test.equal(picker.saturation_pos, saturation - 1)
+    press("tab"); test.equal(Widget.get_focused(), picker.html_notation)
+    press("tab"); test.equal(Widget.get_focused(), picker.rgba_notation)
+  end)
+
+  test.it("records one full shortcut and then resumes dialog navigation", function(c)
+    local dialog = KeybindDialog()
+    c.roots[#c.roots + 1] = dialog
+    dialog:set_bindings({"ctrl+g"})
+    dialog:show(); core.root_view:update()
+    dialog.shortcuts:set_focus()
+    press("down"); test.is_nil(dialog.selected)
+    press("return"); test.equal(dialog.selected, 1)
+    press("tab", true)
+    test.equal(dialog.shortcuts:get_row_text(1), "shift+tab")
+    test.is_nil(dialog.selected)
+    press("tab"); test.equal(Widget.get_focused(), dialog.add)
+    press("tab"); press("tab"); test.equal(Widget.get_focused(), dialog.save)
+    dialog.selected = 1
+    dialog:hide_floating()
+    local editor = require("core.docview")(require("core.doc")())
+    core.set_active_view(editor)
+    press("tab")
+    test.ok(editor.doc.lines[1]:match("^%s+"))
+  end)
+
+  test.it("opens the existing row editor with Enter and keeps the child dialog focused", function(c)
+    local root = root_widget(c)
+    core.root_view.root_node:add_view(root)
+    local items = ItemsList(root)
+    items:add_item("Value")
+    root:update(); items.list:set_focus(); press("down"); press("return")
+    local popup = core.root_view.floating_views[#core.root_view.floating_views]
+    test.equal(popup.type_name, "widget.inputdialog")
+    press("tab")
+    test.ok(popup:owns_view(core.active_view))
+    press("escape")
+    test.equal(Widget.get_focused(), items.list)
+  end)
+
+  test.it("keeps the remembered field separate from external editor focus", function(c)
+    local root = root_widget(c)
+    local field = TextBox(root, "remembered")
+    root:update(); field:set_focus()
+    local editor = require("core.docview")(require("core.doc")())
+    core.set_active_view(editor)
+    root:update()
+    test.is_nil(Widget.get_focused())
+    test.equal(root.child_active, field)
+    field:set_focus()
+    test.equal(core.active_view, field.textview)
+    core.set_active_view(editor)
+    field:hide()
+    test.equal(core.active_view, editor)
+    press("tab")
+    test.ok(editor.doc.lines[1]:match("^%s+"))
+  end)
+
+  test.it("keeps focus on scrolled-out virtual rows until they are filtered or removed", function(c)
+    local root = root_widget(c)
+    local list = WidgetList(root)
+    list:set_size(300, 90)
+    for idx = 1, 12 do
+      list:add_item(idx, function(row) row.control = Button(row, "Row " .. idx) end)
+    end
+    root:update(); list.items[1].row.control:set_focus()
+    list.scroll.y, list.scroll.to.y = 200, 200
+    root:update()
+    test.not_ok(list.items[1].row.visible)
+    press("tab")
+    test.equal(Widget.get_focused(), list.items[2].row.control)
+    local removed = list.items[2].row.control
+    list:remove_item(2)
+    test.not_equal(Widget.get_focused(), removed)
+    test.ok(Widget.get_focused() == list.items[2].row.control)
+  end)
+
+  test.it("reaches all Settings tabs and their fixed search fields using ordinary bindings", function(c)
+    local settings = require "plugins.settings"
+    local view = getmetatable(settings.ui)()
+    c.roots[#c.roots + 1] = view
+    view:show()
+    core.root_view.root_node:add_view(view)
+    for _ = 1, 20 do core.root_view:update() end
+    local notebook = view.notebook
+    notebook.active_pane.tab:set_focus()
+    for _ = 1, 4 do
+      local tab = notebook.active_pane
+      press("right")
+      test.not_equal(notebook.active_pane, tab)
+      for _ = 1, 5 do core.root_view:update() end
+      local pane = notebook.active_pane
+      local search = pane.name == "core" and view.core_sections.search
+        or pane.name == "plugins" and view.plugin_sections.search
+      if not search then
+        for _, child in ipairs(pane.container.childs) do
+          if child:is(TextBox) then search = child; break end
+        end
+      end
+      test.not_nil(search)
+      press("tab")
+      test.ok(Widget.get_focused() == search, pane.name .. " filter must be first")
+      press("tab", true)
+      test.ok(Widget.get_focused() == pane.tab)
+    end
+  end)
+
+  test.it("opens the Settings keybinding editor with either Enter key or a double-click", function(c)
+    local settings = require "plugins.settings"
+    local view = getmetatable(settings.ui)()
+    c.roots[#c.roots + 1] = view
+    view:show()
+    core.root_view.root_node:add_view(view)
+    view.notebook:set_pane("keybindings")
+    for _ = 1, 5 do core.root_view:update() end
+    local list
+    for _, child in ipairs(view.keybinds.childs) do
+      if child:is(ListBox) then list = child; break end
+    end
+    test.not_nil(list)
+    list:filter(function(_, _, _, data) return data == "doc:newline" and 1 end)
+    core.root_view:update()
+    list:set_focus()
+    press("home")
+    test.equal(list:get_row_data(list:get_selected()), "doc:newline")
+    for _, key in ipairs { "return", "keypad enter", "double-click" } do
+      if key == "double-click" then
+        local x, y = list:get_content_offset()
+        x = x + list.border.width + 10
+        y = y + list.border.width + list.rows[1].y + list.rows[1].h / 2
+        core.on_event("mousemoved", x, y, 1, 0)
+        core.on_event("mousepressed", "left", x, y, 1)
+        core.on_event("mousereleased", "left", x, y)
+        test.equal(#core.root_view.floating_views, 0)
+        core.on_event("mousepressed", "left", x, y, 2)
+        core.on_event("mousereleased", "left", x, y)
+      else
+        press(key)
+      end
+      local dialog = core.root_view.floating_views[#core.root_view.floating_views]
+      test.not_nil(dialog)
+      test.equal(dialog.type_name, "widget.keybinddialog")
+      test.equal(dialog.command, "doc:newline")
+      test.same(dialog:get_bindings(), { keymap.get_binding("doc:newline") })
+      test.ok(dialog:owns_view(core.active_view))
+      test.is_nil(dialog.selected)
+      press("escape")
+      test.ok(Widget.get_focused() == list)
+    end
+  end)
+
+  test.it("does not keep requesting redraw after focus settles", function(c)
+    local root = root_widget(c)
+    local button = Button(root, "Focused")
+    button:set_focus()
+    for _ = 1, 30 do root:update() end
+    core.redraw = false
+    root:update()
+    test.not_ok(core.redraw)
+  end)
 end)

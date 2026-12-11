@@ -1802,11 +1802,13 @@ local SettingsSections = FoldingBook:extend()
 ---@param parent widget
 ---@param placeholder string
 function SettingsSections:new(parent, placeholder)
+  -- This sibling must precede the section list in keyboard focus order.
+  local search = TextBox(parent, "", placeholder, { clearable = true })
   SettingsSections.super.new(self, parent)
   self.border.width = 0
   self.all_panes, self.entries, self.expansion = self.panes, {}, {}
   self.filter_value = ""
-  self.search = TextBox(parent, "", placeholder, { clearable = true })
+  self.search = search
   self.empty = Label(parent, "No settings match your search.", true)
   self.empty:hide()
   local sections = self
@@ -1985,11 +1987,9 @@ local ResetButton = Button:extend()
 
 ---Create a reset action without changing the general Widget button API.
 ---@param parent widget
----@param heading widget
 ---@param path string
-function ResetButton:new(parent, heading, path)
+function ResetButton:new(parent, path)
   ResetButton.super.new(self, parent, "Reset")
-  self.heading = heading
   self.border.width = 0
   self.padding.x, self.padding.y = style.padding.x / 2, 0
   self:toggle_background(false)
@@ -2065,9 +2065,17 @@ local function add_control(pane, option, context)
     option.type = settings.type[option.type:upper()]
   end
 
+  local reset
+  -- Register the heading action before the control it resets.
+  local function add_heading()
+    local label = Label(pane, option.label .. ":", true)
+    if path then reset = ResetButton(pane, path) end
+    return label
+  end
+
   if option.type == settings.type.NUMBER then
     ---@type widget.label
-    heading = Label(pane, option.label .. ":", true)
+    heading = add_heading()
     ---@type widget.numberbox
     local number = NumberBox(
       pane, option_value, option.min, option.max, option.step
@@ -2078,13 +2086,14 @@ local function add_control(pane, option, context)
   elseif option.type == settings.type.TOGGLE then
     ---@type widget.toggle
     local toggle = Toggle(pane, option.label, option_value)
+    if path then reset = ResetButton(pane, path) end
     heading = toggle
     widget = toggle
     found = true
 
   elseif option.type == settings.type.STRING then
     ---@type widget.label
-    heading = Label(pane, option.label .. ":", true)
+    heading = add_heading()
     ---@type widget.textbox
     local string = TextBox(pane, option_value or "")
     widget = string
@@ -2092,7 +2101,7 @@ local function add_control(pane, option, context)
 
   elseif option.type == settings.type.SELECTION then
     ---@type widget.label
-    heading = Label(pane, option.label .. ":", true)
+    heading = add_heading()
     ---@type widget.selectbox
     local select = SelectBox(pane)
     for _, data in pairs(option.values) do
@@ -2138,7 +2147,7 @@ local function add_control(pane, option, context)
 
   elseif option.type == settings.type.LIST_STRINGS then
     ---@type widget.label
-    heading = Label(pane, option.label .. ":", true)
+    heading = add_heading()
     ---@type widget.itemslist
     local list = ItemsList(pane)
     if type(option_value) == "table" then
@@ -2151,7 +2160,7 @@ local function add_control(pane, option, context)
 
   elseif option.type == settings.type.LIST_WIDGETS then
     ---@type widget.label
-    heading = Label(pane, option.label .. ":", true)
+    heading = add_heading()
     ---@type widget.textbox?
     local filter
     if option.filterable ~= false then
@@ -2184,7 +2193,7 @@ local function add_control(pane, option, context)
       end
     end
      ---@type widget.label
-    heading = Label(pane, option.label .. ":", true)
+    heading = add_heading()
     ---@type widget.fontslist
     local fonts = FontsList(pane)
     if type(option_value) == "table" then
@@ -2200,7 +2209,7 @@ local function add_control(pane, option, context)
 
   elseif option.type == settings.type.FILE then
     ---@type widget.label
-    heading = Label(pane, option.label .. ":", true)
+    heading = add_heading()
     ---@type widget.filepicker
     local file = FilePicker(pane, option_value or "")
     if option.exists then
@@ -2214,7 +2223,7 @@ local function add_control(pane, option, context)
 
   elseif option.type == settings.type.DIRECTORY then
     ---@type widget.label
-    heading = Label(pane, option.label .. ":", true)
+    heading = add_heading()
     ---@type widget.filepicker
     local file = FilePicker(pane, option_value or "")
     if option.exists then
@@ -2228,7 +2237,7 @@ local function add_control(pane, option, context)
 
   elseif option.type == settings.type.COLOR then
     ---@type widget.label
-    heading = Label(pane, option.label .. ":", true)
+    heading = add_heading()
     ---@type widget.colorpicker
     local color = ColorPicker(pane, option_value)
     widget = color
@@ -2238,7 +2247,6 @@ local function add_control(pane, option, context)
   if widget and type(path) ~= "nil" then
     local previous_selection = widget:is(SelectBox) and widget:get_selected()
     local restoring = false
-    local reset
 
     ---Refresh one setting without saving changes emitted by its widget setters.
     ---@param font_value? table Metadata for a font control instead of its runtime group
@@ -2349,8 +2357,8 @@ local function add_control(pane, option, context)
       apply_value(value)
     end
 
-    if heading then
-      reset = ResetButton(pane, heading, path)
+    if reset then
+      reset.heading = heading
       heading.settings_reset = reset
       widget.reset_button = reset
       ---Restore a fresh declared default and remove the persisted override.
@@ -2762,18 +2770,14 @@ function Settings:load_keymap_settings()
     listbox:filter(value)
   end
 
-  function listbox:on_mouse_pressed(button, x, y, clicks)
-    listbox.super.on_mouse_pressed(self, button, x, y, clicks)
-    local idx = listbox:get_selected()
-    local data = listbox:get_row_data(idx)
-    if clicks == 2 and not keymap_dialog:is_visible() then
-      local bindings = { keymap.get_binding(data) }
-      keymap_dialog:set_bindings(bindings)
-      keymap_dialog.row_id = idx
-      keymap_dialog.command = data
-      keymap_dialog.listbox = self
-      keymap_dialog:show()
-    end
+  function listbox:on_row_activate(idx, data)
+    if keymap_dialog:is_visible() then return end
+    local bindings = { keymap.get_binding(data) }
+    keymap_dialog:set_bindings(bindings)
+    keymap_dialog.row_id = idx
+    keymap_dialog.command = data
+    keymap_dialog.listbox = self
+    keymap_dialog:show()
   end
 
   ---@param self widget
@@ -2795,18 +2799,7 @@ local function layout_settings_childs(childs, width)
   local prev_child = nil
   for pos=#childs, 1, -1 do
     local child = childs[pos]
-    if child:is(ResetButton) then
-      if child.visible then
-        local heading = child.heading
-        local x = heading:get_right() + style.padding.x / 2
-        local y = heading.position.ry
-        if x + child:get_width() > width - 10 then
-          x, y = 10, heading:get_bottom() + 5 * SCALE
-          prev_child = child
-        end
-        child:set_position(x, y)
-      end
-    elseif child.visible then
+    if child.visible and not child:is(ResetButton) then
       local x, y = 10, (10 * SCALE)
       if prev_child then
         if
@@ -2844,6 +2837,17 @@ local function layout_settings_childs(childs, width)
       end
       child:set_position(x, y)
       prev_child = child
+      -- Position the action with its heading, independent of creation order.
+      local reset = child.settings_reset
+      if reset and reset.visible then
+        local rx = child:get_right() + style.padding.x / 2
+        local ry = child.position.ry
+        if rx + reset:get_width() > width - 10 then
+          rx, ry = 10, child:get_bottom() + 5 * SCALE
+          prev_child = reset
+        end
+        reset:set_position(rx, ry)
+      end
     end
   end
 end

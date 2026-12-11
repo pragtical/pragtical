@@ -72,14 +72,16 @@ test.describe("setting resets", function()
   end)
 
   ---Create an isolated generated control with matching saved and live overrides.
-  local function control(c, option, class, value)
+  local function control(c, option, class, value, with_previous)
     option.label, option.path = option.label or "Example", option.path or "value"
     config.plugins.settings_reset[option.path] = value
     settings.config.plugins = { settings_reset = { [option.path] = value } }
     local file = assert(io.open(USERDIR .. "/user_settings.lua", "w"))
     file:write("return {config=", common.serialize(settings.config), "}")
     file:close()
-    local view = settings.show_config("Reset Tests", { option }, "settings_reset")
+    local spec = { option }
+    if with_previous then table.insert(spec, 1, { type = "button", label = "Earlier action" }) end
+    local view = settings.show_config("Reset Tests", spec, "settings_reset")
     c.views[#c.views + 1] = view
     view:set_size(800, 600)
     for _ = 1, 10 do view:update() end
@@ -107,10 +109,37 @@ test.describe("setting resets", function()
         values = { {"Default", false}, {"Custom", "custom"} }
       }
       local original = common.serialize(option.default)
-      local widget = control(c, option, case[2], case[4])
+      local widget, view = control(c, option, case[2], case[4], true)
       test.ok(widget.reset_button.enabled)
       test.ok(widget.reset_button.visible)
+      local target = widget:is(NumberBox) and widget.textbox
+        or widget:is(ItemsList) and widget.list or widget
+      local first = widget:is(Toggle) and widget or widget.reset_button
+      local second = widget:is(Toggle) and widget.reset_button or target
+      core.set_active_view(view)
+      test.ok(core.on_event("keypressed", "tab"))
+      test.equal(Widget.get_focused().label, "Earlier action")
+      test.ok(core.on_event("keypressed", "tab"))
+      test.ok(Widget.get_focused() == first, "Incorrect first control for " .. case[1])
+      test.ok(core.on_event("keypressed", "tab"))
+      test.ok(Widget.get_focused() == second, "Incorrect second control for " .. case[1])
+      local shift = keymap.modkeys.shift
+      keymap.modkeys.shift = true
+      local handled = core.on_event("keypressed", "tab")
+      keymap.modkeys.shift = shift
+      test.ok(handled)
+      test.ok(Widget.get_focused() == first)
+      if widget:is(Toggle) then
+        view:set_size(100, 500)
+        for _ = 1, 10 do view:update() end
+        local y = widget.reset_button.position.ry
+        test.ok(y > widget:get_bottom())
+        for _ = 1, 10 do view:update() end
+        test.equal(widget.reset_button.position.ry, y)
+      end
+      widget.reset_button:set_focus()
       widget.reset_button:on_click()
+      test.ok(Widget.get_focused() == target, "Reset must retain neighbouring focus for " .. case[1])
       test.same(config.plugins.settings_reset.value, case[3])
       if case[1] == "color" then
         local actual = case[5](widget)
