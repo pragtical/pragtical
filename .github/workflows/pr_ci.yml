@@ -1,9 +1,10 @@
 name: Pull Requests CI
 
 on:
-  pull_request:
-    branches:
-      - '*'
+  # Temporarily test PRs with rolling.yml instead.
+  # pull_request:
+  #   branches:
+  #     - '*'
 
   workflow_dispatch:
 
