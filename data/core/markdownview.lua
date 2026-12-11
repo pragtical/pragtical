@@ -2,6 +2,7 @@ local core = require "core"
 local common = require "core.common"
 local config = require "core.config"
 local ImageView = require "core.imageview"
+local keymap = require "core.keymap"
 local style = require "core.style"
 local syntax = require "core.syntax"
 local tokenizer = require "core.tokenizer"
@@ -4767,6 +4768,20 @@ function MarkdownView:set_hovered_link(url)
   else
     core.status_view:remove_tooltip()
   end
+end
+
+---Copy selected popup text without taking focus from the owning document.
+---@param stroke string Normalized key binding
+---@return boolean consumed Whether selected text was copied
+function MarkdownView:on_key_pressed(stroke)
+  if self:has_selection() then
+    for _, binding in ipairs(keymap.get_bindings("markdown-view:copy") or {}) do
+      if stroke == binding then
+        return self:copy_selection()
+      end
+    end
+  end
+  return false
 end
 
 ---@param button string
