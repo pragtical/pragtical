@@ -35,9 +35,32 @@ and writes a portable ZIP and installer to `artifacts/windows/`. Add
 MSYS2 and the Visual C++ redistributable are not needed for these packages;
 the editor and its compiled dependencies use the static MSVC runtime.
 
+For macOS cross-builds on Linux, put an OSXCross toolchain with the macOS 15.5
+SDK on `PATH`. Install xorriso and the Python packages `ds_store==1.3.1` and
+`mac_alias==2.2.3`, then run from the repository root:
+
+```sh
+bash scripts/install-macos-tools.sh /tmp/pragtical-macos-tools
+export PATH="/tmp/pragtical-macos-tools/bin:$PATH"
+export SDKROOT="$(xcrun --show-sdk-path)"
+bash scripts/build.sh --bundle --forcefallback --lto \
+  --cross-platform macos --cross-arch x86_64 \
+  --cross-file resources/cross/macos-osxcross-x86_64.ini
+bash scripts/package.sh --version dev --dmg --release \
+  --cross-platform macos --cross-arch x86_64
+```
+
+Use `arm64` instead of `x86_64` for Apple Silicon. The Intel deployment target
+remains 10.11; ARM64 targets 11.0. The tool installer adds the compiler-rt
+availability helper to the selected SDK, so that SDK must be writable.
+Packages are ad-hoc signed after stripping. macOS PGO training and runtime
+tests require macOS and are not run by the Linux cross-build jobs.
+
 ### Package
 
-- **appdmg.sh**:    Create a macOS DMG image using [AppDMG][1].
+- **appdmg.sh**:    Create a DMG with [AppDMG][1] on macOS or `appdmg.py` on Linux.
+- **appdmg.py**:    Linux DMG packaging with xorriso, libdmg-hfsplus and rcodesign.
+- **install-macos-tools.sh**: Install Linux DMG and ad-hoc signing tools locally.
 - **appimage.sh**:  [AppImage][2] builder.
 - **innosetup.sh**: Creates a 32/64 bit [InnoSetup][3] installer package.
 - **package.sh**:   Creates all binary / DMG image / installer / source packages.

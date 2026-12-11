@@ -58,56 +58,29 @@ jobs:
           path: ${{ env.INSTALL_NAME }}.tar.gz
 
   build_macos:
-    name: macOS
+    name: macOS (Linux cross-build)
     strategy:
       matrix:
-        config:
-          - arch: x86_64
-            image: macos-15-intel
-          - arch: arm64
-            image: macos-15
-    runs-on: ${{ matrix.config.image }}
+        arch: [x86_64, arm64]
+    runs-on: ubuntu-24.04
     env:
-      CC: clang
-      CXX: clang++
+      INSTALL_NAME: pragtical-${{ github.event.pull_request.number || github.run_number }}-macos-${{ matrix.arch }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
         with: { fetch-depth: 0 }
-      - name: System Information
-        run: |
-          system_profiler SPSoftwareDataType
-          bash --version
-          gcc -v
-          xcodebuild -version
-      - name: Set Environment Variables
-        run: |
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "INSTALL_REF=${GITHUB_REF##*/}" >> "$GITHUB_ENV"
-          echo "INSTALL_NAME=pragtical-${GITHUB_REF##*/}-macos-${{ matrix.config.arch }}" >> "$GITHUB_ENV"
-      - name: Python Setup
-        uses: actions/setup-python@v7
+      - name: Build macOS packages
+        uses: ./.github/actions/macos-build
         with:
-          python-version: 3.9
-      - name: Setup cmake
-        uses: jwlawson/actions-setup-cmake@v2
-      - name: Install Dependencies
-        run: bash scripts/install-dependencies.sh --debug
-      - name: Build
-        run: |
-          bash --version
-          bash scripts/build.sh --bundle --debug --forcefallback
-      - name: Run Tests
-        run: |
-          source scripts/common.sh
-          SDL_VIDEO_DRIVER=dummy SDL_AUDIO_DRIVER=dummy ./scripts/run-local "$(get_default_build_dir)" test scripts/lua/tests
-      - name: Create DMG Image
-        run: bash scripts/package.sh --version ${INSTALL_REF} --debug --dmg
+          arch: ${{ matrix.arch }}
+          configuration: pr
+          version: ${{ github.event.pull_request.number || github.run_number }}
       - name: Upload Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: macOS DMG ${{ matrix.config.arch }}
+          name: macOS DMG ${{ matrix.arch }}
           path: ${{ env.INSTALL_NAME }}.dmg
+          if-no-files-found: error
 
   build_windows_msvc:
     name: Windows (MSVC)

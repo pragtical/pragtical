@@ -25,7 +25,7 @@ show_help() {
   echo "-A --appimage                 Create an AppImage (Linux only)."
   echo "-B --binary                   Create a normal / portable package or macOS bundle,"
   echo "                              depending on how the build was configured. (Default.)"
-  echo "-D --dmg                      Create a DMG disk image with AppDMG (macOS only)."
+  echo "-D --dmg                      Create a macOS DMG disk image."
   echo "-I --innosetup                Create a InnoSetup package (Windows only)."
   echo "-r --release                  Strip debugging symbols."
   echo "-S --source                   Create a source code package,"
@@ -157,11 +157,7 @@ main() {
         shift
         ;;
       -D|--dmg)
-        if [[ "$platform" != "macos" ]]; then
-          echo "Warning: ignoring --dmg option, works only under macOS."
-        else
-          dmg=true
-        fi
+        dmg=true
         shift
         ;;
       -I|--innosetup)
@@ -212,6 +208,11 @@ main() {
     platform="${cross_platform:-$platform}"
     arch="${cross_arch:-$arch}"
     build_dir="$(get_default_build_dir "$platform" "$arch")"
+  fi
+
+  if [[ $dmg == true && $platform != "macos" ]]; then
+    echo "Warning: ignoring --dmg option, requires a macOS target."
+    dmg=false
   fi
 
   # The source package doesn't require a previous build,

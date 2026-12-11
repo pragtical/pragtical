@@ -77,11 +77,7 @@ main() {
         shift
         ;;
       -B|--bundle)
-        if [[ "$platform" != "macos" ]]; then
-          echo "Warning: ignoring --bundle option, works only under macOS."
-        else
-          bundle="-Dbundle=true"
-        fi
+        bundle="-Dbundle=true"
         shift
         ;;
       -P|--portable)
@@ -129,11 +125,6 @@ main() {
     exit 1
   fi
 
-  if [[ $platform == "macos" && -n $bundle && -n $portable ]]; then
-      echo "Warning: \"bundle\" and \"portable\" specified; excluding portable package."
-      portable=""
-  fi
-
   # if CROSS_ARCH is used, it will be picked up
   cross="${cross:-$CROSS_ARCH}"
   if [[ -n "$cross" ]]; then
@@ -158,6 +149,16 @@ main() {
     cross_file=("--cross-file" "${cross_file:-resources/cross/$platform-$arch.ini}")
     # reload build_dir because platform and arch might change
     build_dir="$(get_default_build_dir "$platform" "$arch")"
+  fi
+
+  if [[ -n $bundle ]]; then
+    if [[ $platform != "macos" ]]; then
+      echo "Warning: ignoring --bundle option, requires a macOS target."
+      bundle=""
+    elif [[ -n $portable ]]; then
+      echo "Warning: \"bundle\" and \"portable\" specified; excluding portable package."
+      portable=""
+    fi
   fi
 
   # arch and platform specific stuff

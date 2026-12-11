@@ -125,48 +125,24 @@ jobs:
             Pragtical-${{ env.INSTALL_REF }}-${{ matrix.config.arch }}.AppImage.zsync
 
   build_macos:
-    name: macOS
+    name: macOS (Linux cross-build)
     needs: release
     strategy:
       matrix:
-        config:
-          - arch: x86_64
-            image: macos-15-intel
-          - arch: arm64
-            image: macos-15
-    runs-on: ${{ matrix.config.image }}
+        arch: [x86_64, arm64]
+    runs-on: ubuntu-24.04
     env:
-      CC: clang
-      CXX: clang++
+      INSTALL_NAME: pragtical-${{ needs.release.outputs.version }}-macos-${{ matrix.arch }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
         with: { fetch-depth: 0 }
-      - name: System Information
-        run: |
-          system_profiler SPSoftwareDataType
-          bash --version
-          gcc -v
-          xcodebuild -version
-      - name: Set Environment Variables
-        run: |
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "INSTALL_REF=${{ needs.release.outputs.version }}" >> "$GITHUB_ENV"
-          echo "INSTALL_NAME=pragtical-${{ needs.release.outputs.version }}-macos-${{ matrix.config.arch }}" >> "$GITHUB_ENV"
-      - name: Python Setup
-        uses: actions/setup-python@v7
+      - name: Build macOS packages
+        uses: ./.github/actions/macos-build
         with:
-          python-version: 3.9
-      - name: Setup cmake
-        uses: jwlawson/actions-setup-cmake@v2
-      - name: Install Dependencies
-        run: bash scripts/install-dependencies.sh --debug
-      - name: Build
-        run: |
-          bash scripts/build.sh --bundle --debug --forcefallback --lto --pgo --release
-      - name: Create DMG Image
-        run: |
-          bash scripts/package.sh --version ${INSTALL_REF} --debug --addons --dmg --release
+          arch: ${{ matrix.arch }}
+          configuration: release
+          version: ${{ needs.release.outputs.version }}
       - name: Upload Files
         uses: softprops/action-gh-release@v3
         with:

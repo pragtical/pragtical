@@ -6,6 +6,10 @@ if [ ! -e "src/api/api.h" ]; then
   exit 1
 fi
 
+if [[ "$OSTYPE" == "linux"* ]]; then
+  python3 scripts/appdmg.py Pragtical.app "$1.dmg"
+else
+
 cat > pragtical-dmg.json << EOF
 {
   "title": "Pragtical",
@@ -22,9 +26,10 @@ cat > pragtical-dmg.json << EOF
     }
   },
   "contents": [
-    { "x": 144, "y": 248, "type": "file", "path": "$(pwd)/Pragtical.app" },
-    { "x": 336, "y": 248, "type": "link", "path": "/Applications" }
+    { "x": 144, "y": 238, "type": "file", "path": "$(pwd)/Pragtical.app" },
+    { "x": 336, "y": 238, "type": "link", "path": "/Applications" }
   ]
 }
 EOF
 ~/node_modules/appdmg/bin/appdmg.js pragtical-dmg.json "$(pwd)/$1.dmg"
+fi
