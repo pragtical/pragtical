@@ -1,5 +1,6 @@
 local core = require "core"
 local config = require "core.config"
+local keymap = require "core.keymap"
 local View = require "core.view"
 local RootView = require "core.rootview"
 local test = require "core.test"
@@ -27,6 +28,7 @@ test.describe("autocomplete floating popups", function()
   end)
 
   test.test("completion and markdown use shared ownership and pointer capture", function(context)
+    context.view.doc:insert(1, 1, "Editor text\n")
     autocomplete.complete({ name = "floating-test", files = ".*", items = {
       sample = { desc = ("Documentation paragraph.\n\n"):rep(80) }
     } })
@@ -44,6 +46,18 @@ test.describe("autocomplete floating popups", function()
     core.on_event("mousepressed", "left", doc.position.x + 10, doc.position.y + 10, 1)
     core.on_event("mousereleased", "left", -10, -10)
     test.is_nil(core.root_view.grab)
+    doc.selection_anchor, doc.selection_cursor = 1, 14
+    local modifier = PLATFORM == "Mac OS X" and "left command" or "left ctrl"
+    keymap.on_key_pressed(modifier)
+    keymap.on_key_pressed("c")
+    keymap.on_key_released(modifier)
+    test.equal(system.get_clipboard(), "Documentation")
+    test.equal(core.active_view, context.view)
+    doc:clear_selection()
+    keymap.on_key_pressed(modifier)
+    keymap.on_key_pressed("c")
+    keymap.on_key_released(modifier)
+    test.equal(system.get_clipboard(), "Editor text\n")
     core.set_active_view(View())
     core.root_view:update()
     test.equal(#core.root_view.floating_views, 0)
