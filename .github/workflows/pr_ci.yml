@@ -63,13 +63,14 @@ jobs:
       matrix:
         config:
           - arch: x86_64
-            image: macos-15-intel
+            image: macos-15
           - arch: arm64
             image: macos-15
     runs-on: ${{ matrix.config.image }}
     env:
       CC: clang
       CXX: clang++
+      CROSS_ARCH: ${{ matrix.config.arch == 'x86_64' && 'x86_64' || '' }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
@@ -85,6 +86,12 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           echo "INSTALL_REF=${GITHUB_REF##*/}" >> "$GITHUB_ENV"
           echo "INSTALL_NAME=pragtical-${GITHUB_REF##*/}-macos-${{ matrix.config.arch }}" >> "$GITHUB_ENV"
+      - name: Enable Rosetta for x86_64 Tests
+        if: ${{ matrix.config.arch == 'x86_64' }}
+        run: |
+          if ! /usr/bin/arch -x86_64 /usr/bin/true; then
+            sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+          fi
       - name: Python Setup
         uses: actions/setup-python@v7
         with:
@@ -97,6 +104,8 @@ jobs:
         run: |
           bash --version
           bash scripts/build.sh --bundle --debug --forcefallback
+          source scripts/common.sh
+          test "$(lipo -archs "$(get_default_build_dir)/src/pragtical")" = "${{ matrix.config.arch }}"
       - name: Run Tests
         run: |
           source scripts/common.sh

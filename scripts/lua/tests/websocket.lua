@@ -1,226 +1,135 @@
-local common = require "core.common"
+local bit = bit
 local test = require "core.test"
 local websocket = require "core.websocket"
+local Server = dofile(debug.getinfo(1, "S").source:sub(2):match("^(.*)[/\\]")
+  .. "/../fixtures/net_server.lua")
 
-local temp_root
-
-local WEBSOCKET_SERVER_SCRIPT = [=[
-import base64
-import hashlib
-import socket
-import sys
-
-
-GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-
-
-def recv_exact(conn, size):
-    data = b""
-    while len(data) < size:
-        chunk = conn.recv(size - len(data))
-        if not chunk:
-            raise ConnectionError("connection closed")
-        data += chunk
-    return data
-
-
-def read_frame(conn):
-    b1, b2 = recv_exact(conn, 2)
-    fin = (b1 & 0x80) != 0
-    opcode = b1 & 0x0F
-    masked = (b2 & 0x80) != 0
-    length = b2 & 0x7F
-
-    if length == 126:
-        length = int.from_bytes(recv_exact(conn, 2), "big")
-    elif length == 127:
-        length = int.from_bytes(recv_exact(conn, 8), "big")
-
-    mask = recv_exact(conn, 4) if masked else b""
-    payload = recv_exact(conn, length)
-    if masked:
-        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-    return fin, opcode, payload
-
-
-def send_frame(conn, opcode, payload=b"", fin=True):
-    first = (0x80 if fin else 0) | opcode
-    header = bytearray([first])
-    length = len(payload)
-    if length < 126:
-        header.append(length)
-    elif length < 65536:
-        header.append(126)
-        header.extend(length.to_bytes(2, "big"))
-    else:
-        header.append(127)
-        header.extend(length.to_bytes(8, "big"))
-    conn.sendall(bytes(header) + payload)
-
-
-def read_upgrade_request(conn):
-    request = b""
-    while b"\r\n\r\n" not in request:
-        chunk = conn.recv(4096)
-        if not chunk:
-            raise ConnectionError("handshake closed")
-        request += chunk
-
-    headers = {}
-    lines = request.decode("utf-8").split("\r\n")
-    method, path, _ = lines[0].split(" ", 2)
-    for line in lines[1:]:
-        if not line:
-            break
-        key, value = line.split(":", 1)
-        headers[key.lower()] = value.strip()
-    return method, path, headers
-
-
-def upgrade(conn, selected_protocol=None, bad_accept=False):
-    _, path, headers = read_upgrade_request(conn)
-    accept = "invalid"
-    if not bad_accept:
-        key = headers["sec-websocket-key"]
-        accept = base64.b64encode(
-            hashlib.sha1((key + GUID).encode("utf-8")).digest()
-        ).decode("ascii")
-
-    response = [
-        "HTTP/1.1 101 Switching Protocols",
-        "Upgrade: websocket",
-        "Connection: Upgrade",
-        f"Sec-WebSocket-Accept: {accept}",
-    ]
-    if selected_protocol:
-        response.append(f"Sec-WebSocket-Protocol: {selected_protocol}")
-    response.append("")
-    response.append("")
-    conn.sendall("\r\n".join(response).encode("utf-8"))
-    return path, headers
-
-
-def serve_echo(server):
-    conn, _ = server.accept()
-    with conn:
-        _, headers = upgrade(conn, selected_protocol="chat")
-        assert "chat" in headers.get("sec-websocket-protocol", ""), headers
-        send_frame(conn, 0x9, b"srv-ping")
-
-        while True:
-            _, opcode, payload = read_frame(conn)
-            if opcode == 0x1:
-                send_frame(conn, 0x1, b"echo:" + payload)
-            elif opcode == 0x2:
-                send_frame(conn, 0x2, b"bin:" + payload)
-            elif opcode == 0x9:
-                send_frame(conn, 0xA, payload)
-            elif opcode == 0x8:
-                send_frame(conn, 0x8, payload)
-                break
-
-
-def serve_reconnect(server):
-    conn1, _ = server.accept()
-    with conn1:
-        upgrade(conn1)
-        _, opcode, payload = read_frame(conn1)
-        assert opcode == 0x1 and payload == b"hello", (opcode, payload)
-        conn1.shutdown(socket.SHUT_RDWR)
-
-    conn2, _ = server.accept()
-    with conn2:
-        upgrade(conn2)
-        _, opcode, payload = read_frame(conn2)
-        assert opcode == 0x1 and payload == b"restored", (opcode, payload)
-        send_frame(conn2, 0x1, b"restored-ok")
-
-        while True:
-            _, opcode, payload = read_frame(conn2)
-            if opcode == 0x8:
-                send_frame(conn2, 0x8, payload)
-                break
-
-
-def serve_badaccept(server):
-    conn, _ = server.accept()
-    with conn:
-        upgrade(conn, bad_accept=True)
-
-
-port_path = sys.argv[2] if len(sys.argv) > 2 else None
-try:
-    server = socket.create_server(("127.0.0.1", 0), reuse_port=False)
-except PermissionError as exc:
-    if port_path:
-        with open(port_path, "w", encoding="utf-8") as fp:
-            fp.write("SKIP:" + str(exc))
-        sys.exit(0)
-    raise
-
-if port_path:
-    with open(port_path, "w", encoding="utf-8") as fp:
-        fp.write(str(server.getsockname()[1]))
-else:
-    print(server.getsockname()[1], flush=True)
-
-mode = sys.argv[1]
-with server:
-    if mode == "echo":
-        serve_echo(server)
-    elif mode == "reconnect":
-        serve_reconnect(server)
-    elif mode == "badaccept":
-        serve_badaccept(server)
-    else:
-        raise RuntimeError(f"unknown mode: {mode}")
-]=]
-
-local function write_file(path, content)
-  local file, err = io.open(path, "wb")
-  test.not_nil(file, err)
-  file:write(content)
-  file:close()
+local function pack32(value)
+  return string.char(bit.band(bit.rshift(value, 24), 255),
+    bit.band(bit.rshift(value, 16), 255), bit.band(bit.rshift(value, 8), 255), bit.band(value, 255))
 end
 
-local function python_command(script_path, mode, port_path)
-  if PLATFORM == "Windows" then
-    return { "python", "-u", script_path, mode, port_path }
-  end
-  return { "python3", "-u", script_path, mode, port_path }
+local function rotate(value, amount)
+  return bit.bor(bit.lshift(value, amount), bit.rshift(value, 32 - amount)) % 0x100000000
 end
 
-local function read_server_port(proc, port_path, label)
-  local deadline = system.get_time() + 5
-  while system.get_time() < deadline do
-    local file = io.open(port_path, "rb")
-    if file then
-      local content = file:read("*a")
-      file:close()
-      if content:find("^SKIP:") then
-        test.skip_now(label .. " test server cannot create local sockets")
-      end
-      local port = tonumber(content)
-      if port then
-        return port
-      end
-      if not proc:running() then
-        test.fail(label .. " test server wrote invalid port: " .. content, 2)
-      end
+-- Independent fixture implementation, checked against RFC 6455's handshake vector.
+local function accept_key(key)
+  local data = key .. "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+  local size = #data
+  data = data .. "\128" .. string.rep("\0", (55 - size) % 64)
+    .. pack32(math.floor(size / 0x20000000)) .. pack32(size * 8)
+  local hash = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0 }
+  for offset = 1, #data, 64 do
+    local words = {}
+    for i = 0, 15 do
+      local a, b, c, d = data:byte(offset + i * 4, offset + i * 4 + 3)
+      words[i] = ((a * 256 + b) * 256 + c) * 256 + d
     end
-    if not proc:running() then
-      break
+    for i = 16, 79 do
+      words[i] = rotate(bit.bxor(bit.bxor(words[i - 3], words[i - 8]),
+        bit.bxor(words[i - 14], words[i - 16])), 1)
     end
-    coroutine.yield(0.01)
+    local a, b, c, d, e = table.unpack(hash)
+    for i = 0, 79 do
+      local f, k
+      if i < 20 then
+        f, k = bit.bor(bit.band(b, c), bit.band(bit.bnot(b), d)), 0x5a827999
+      elseif i < 40 then
+        f, k = bit.bxor(bit.bxor(b, c), d), 0x6ed9eba1
+      elseif i < 60 then
+        f, k = bit.bor(bit.bor(bit.band(b, c), bit.band(b, d)), bit.band(c, d)), 0x8f1bbcdc
+      else
+        f, k = bit.bxor(bit.bxor(b, c), d), 0xca62c1d6
+      end
+      local value = (rotate(a, 5) + f + e + k + words[i]) % 0x100000000
+      a, b, c, d, e = value, a, rotate(b, 30), c, d
+    end
+    for i, value in ipairs { a, b, c, d, e } do
+      hash[i] = (hash[i] + value) % 0x100000000
+    end
   end
+  data = pack32(hash[1]) .. pack32(hash[2]) .. pack32(hash[3]) .. pack32(hash[4]) .. pack32(hash[5])
+  local alphabet, encoded = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", {}
+  for offset = 1, #data, 3 do
+    local value = data:byte(offset) * 65536 + (data:byte(offset + 1) or 0) * 256
+      + (data:byte(offset + 2) or 0)
+    for i = 1, 4 do
+      local index = math.floor(value / 2 ^ (24 - i * 6)) % 64 + 1
+      encoded[#encoded + 1] = offset + i - 2 <= #data and alphabet:sub(index, index) or "="
+    end
+  end
+  return table.concat(encoded)
+end
+assert(accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
 
-  proc:wait(1000, 0.01)
-  local stderr = proc:read_stderr(65536) or ""
-  if stderr:find("Operation not permitted", 1, true) then
-    test.skip_now(label .. " test server cannot create local sockets")
+local function read_frame(server)
+  local first, second = server:read(2):byte(1, 2)
+  assert(second >= 128, "client frame must be masked")
+  local length = second % 128
+  if length == 126 or length == 127 then
+    local bytes = server:read(length == 126 and 2 or 8)
+    length = 0
+    for i = 1, #bytes do length = length * 256 + bytes:byte(i) end
   end
-  local suffix = stderr ~= "" and (": " .. stderr) or ""
-  test.fail(label .. " test server did not report a port" .. suffix, 2)
+  local mask, payload = server:read(4), {}
+  local data = server:read(length)
+  for i = 1, #data do
+    payload[i] = string.char(bit.bxor(data:byte(i), mask:byte((i - 1) % 4 + 1)))
+  end
+  return first % 16, table.concat(payload)
+end
+
+local function send_frame(server, opcode, payload)
+  payload = payload or ""
+  local length, header = #payload
+  if length < 126 then
+    header = string.char(128 + opcode, length)
+  elseif length < 65536 then
+    header = string.char(128 + opcode, 126, math.floor(length / 256), length % 256)
+  else
+    header = string.char(128 + opcode, 127) .. pack32(0) .. pack32(length)
+  end
+  server:write(header .. payload)
+end
+
+local function upgrade(server, protocol, invalid)
+  local _, _, headers = server:request()
+  local accept = invalid and "invalid" or accept_key(assert(headers["sec-websocket-key"]))
+  local response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    .. "Sec-WebSocket-Accept: " .. accept .. "\r\n"
+  if protocol then
+    assert(headers["sec-websocket-protocol"]:find(protocol, 1, true))
+    response = response .. "Sec-WebSocket-Protocol: " .. protocol .. "\r\n"
+  end
+  server:write(response .. "\r\n")
+end
+
+local function start_websocket_server(context, mode)
+  context.server = Server.new(function(server, accepted)
+    upgrade(server, mode == "echo" and "chat" or nil, mode == "badaccept")
+    if mode == "badaccept" then return end
+    if mode == "reconnect" then
+      local opcode, payload = read_frame(server)
+      assert(opcode == 1 and payload == (accepted == 1 and "hello" or "restored"))
+      if accepted == 1 then return end
+      send_frame(server, 1, "restored-ok")
+    else
+      send_frame(server, 9, "srv-ping")
+    end
+    while true do
+      local opcode, payload = read_frame(server)
+      if opcode == 8 then
+        send_frame(server, 8, payload)
+        return
+      elseif opcode == 9 then
+        send_frame(server, 10, payload)
+      elseif opcode == 1 or opcode == 2 then
+        send_frame(server, opcode, (opcode == 1 and "echo:" or "bin:") .. payload)
+      end
+    end
+  end, 30000)
+  return "ws://127.0.0.1:" .. context.server.port
 end
 
 local function wait_until(predicate, timeout, message)
@@ -235,24 +144,6 @@ local function wait_until(predicate, timeout, message)
   test.fail(message or "timed out waiting for async operation", 2)
 end
 
-local function start_websocket_server(context, mode)
-  local script_path = context.temp_root .. PATHSEP .. "websocket_test_server.py"
-  local port_path = context.temp_root .. PATHSEP .. "websocket_test_server.port"
-  write_file(script_path, WEBSOCKET_SERVER_SCRIPT)
-  context.server_script_paths[#context.server_script_paths + 1] = script_path
-
-  local proc = process.start(python_command(script_path, mode, port_path), {
-    stdout = process.REDIRECT_PIPE,
-    stderr = process.REDIRECT_PIPE,
-  })
-  test.not_nil(proc)
-
-  context.server_processes[#context.server_processes + 1] = proc
-
-  local port = read_server_port(proc, port_path, "WebSocket")
-  return "ws://127.0.0.1:" .. port
-end
-
 local function has_message(messages, expected, is_binary)
   for _, item in ipairs(messages) do
     if item.message == expected and item.is_binary == is_binary then
@@ -263,38 +154,10 @@ local function has_message(messages, expected, is_binary)
 end
 
 test.describe("websocket", function()
-  test.before_each(function(context)
-    temp_root = USERDIR
-      .. PATHSEP .. "websocket-tests-"
-      .. system.get_process_id() .. "-"
-      .. math.floor(system.get_time() * 1000000)
-    local ok, err = common.mkdirp(temp_root)
-    test.ok(ok, err)
-    context.temp_root = temp_root
-    context.server_processes = {}
-    context.server_script_paths = {}
-  end)
-
   test.after_each(function(context)
-    for i = #context.server_processes, 1, -1 do
-      local proc = context.server_processes[i]
-      if proc and proc:running() then
-        proc:terminate()
-        proc:wait(2, 0.01)
-      end
-    end
-
-    for i = #context.server_script_paths, 1, -1 do
-      local script_path = context.server_script_paths[i]
-      if script_path and system.get_file_info(script_path) then
-        local ok, err = os.remove(script_path)
-        test.ok(ok, err)
-      end
-    end
-
-    if context.temp_root and system.get_file_info(context.temp_root) then
-      local ok, err = common.rm(context.temp_root, true)
-      test.ok(ok, err)
+    if context.server then
+      context.server:close()
+      test.is_nil(context.server.error, context.server.error)
     end
   end)
 

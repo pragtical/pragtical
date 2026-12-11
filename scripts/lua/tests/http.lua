@@ -1,225 +1,11 @@
 local common = require "core.common"
 local http = require "core.http"
+local json = require "core.json"
 local test = require "core.test"
+local Server = dofile(debug.getinfo(1, "S").source:sub(2):match("^(.*)[/\\]")
+  .. "/../fixtures/net_server.lua")
 
 local temp_root
-
-local HTTP_SERVER_SCRIPT = [=[
-import json
-import sys
-import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from socketserver import TCPServer
-from urllib.parse import parse_qs, urlsplit
-
-
-PAYLOAD = b"downloaded-data"
-
-
-class LocalHTTPServer(ThreadingHTTPServer):
-    """Bind the loopback fixture without HTTPServer's reverse DNS lookup."""
-
-    def server_bind(self):
-        TCPServer.server_bind(self)
-        self.server_name = self.server_address[0]
-        self.server_port = self.server_address[1]
-
-
-class Handler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def log_message(self, *args, **kwargs):
-        pass
-
-    def _read_body(self):
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        return self.rfile.read(length) if length > 0 else b""
-
-    def _send_json(self, status, payload):
-        data = json.dumps(payload).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(data)
-
-    def _parsed_request(self):
-        parsed = urlsplit(self.path)
-        query = {
-            key: values[0] if len(values) == 1 else values
-            for key, values in parse_qs(parsed.query, keep_blank_values=True).items()
-        }
-        return parsed, query
-
-    def do_GET(self):
-        parsed, query = self._parsed_request()
-
-        if parsed.path == "/json":
-            self._send_json(200, {
-                "method": self.command,
-                "path": parsed.path,
-                "query": query,
-                "header": self.headers.get("X-Test"),
-            })
-            return
-
-        if parsed.path == "/redirect":
-            self.send_response(303)
-            self.send_header("Location", "/json?from=redirect")
-            self.send_header("Content-Length", "0")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            return
-
-        if parsed.path == "/chunked":
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Transfer-Encoding", "chunked")
-            self.send_header("Connection", "close")
-            self.end_headers()
-
-            for chunk in (b"hello ", b"world"):
-                self.wfile.write(("%X\r\n" % len(chunk)).encode("ascii"))
-                self.wfile.write(chunk + b"\r\n")
-                self.wfile.flush()
-                time.sleep(0.01)
-
-            self.wfile.write(b"0\r\n\r\n")
-            self.wfile.flush()
-            return
-
-        if parsed.path == "/download":
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Disposition", 'attachment; filename="payload.txt"')
-            self.send_header("Content-Length", str(len(PAYLOAD)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(PAYLOAD)
-            return
-
-        if parsed.path == "/sse":
-            payload = (
-                ": comment\n"
-                "id: 42\n"
-                "event: notice\n"
-                "retry: 1500\n"
-                "data: hello\n"
-                "data: world\n\n"
-                "data: final\n\n"
-            ).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(payload)
-            self.wfile.flush()
-            return
-
-        self.send_response(404)
-        self.send_header("Content-Length", "0")
-        self.send_header("Connection", "close")
-        self.end_headers()
-
-    def do_HEAD(self):
-        parsed, _ = self._parsed_request()
-        if parsed.path == "/head":
-            self.send_response(204)
-            self.send_header("X-Head", "ok")
-            self.send_header("Content-Length", "0")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            return
-        self.send_response(404)
-        self.send_header("Content-Length", "0")
-        self.send_header("Connection", "close")
-        self.end_headers()
-
-    def do_OPTIONS(self):
-        parsed, _ = self._parsed_request()
-        if parsed.path == "/options":
-            self.send_response(204)
-            self.send_header("Allow", "GET, HEAD, OPTIONS, POST, PUT, DELETE, PATCH")
-            self.send_header("Content-Length", "0")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            return
-        self.send_response(404)
-        self.send_header("Content-Length", "0")
-        self.send_header("Connection", "close")
-        self.end_headers()
-
-    def _handle_body_request(self):
-        parsed, _ = self._parsed_request()
-        if parsed.path != "/echo-body":
-            self.send_response(404)
-            self.send_header("Content-Length", "0")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            return
-
-        body = self._read_body()
-        body_text = body.decode("utf-8")
-        content_type = self.headers.get("Content-Type")
-        decoded = None
-        if content_type and content_type.startswith("application/json"):
-            decoded = json.loads(body_text)
-
-        self._send_json(200, {
-            "method": self.command,
-            "content_type": content_type,
-            "body": body_text,
-            "json": decoded,
-            "request_id": self.headers.get("X-Request-ID"),
-        })
-
-    def do_POST(self):
-        self._handle_body_request()
-
-    def do_PUT(self):
-        self._handle_body_request()
-
-    def do_DELETE(self):
-        self._handle_body_request()
-
-    def do_PATCH(self):
-        self._handle_body_request()
-
-
-port_path = sys.argv[1] if len(sys.argv) > 1 else None
-try:
-    server = LocalHTTPServer(("127.0.0.1", 0), Handler)
-except PermissionError as exc:
-    if port_path:
-        with open(port_path, "w", encoding="utf-8") as fp:
-            fp.write("SKIP:" + str(exc))
-        sys.exit(0)
-    raise
-
-if port_path:
-    with open(sys.argv[1], "w", encoding="utf-8") as fp:
-        fp.write(str(server.server_address[1]))
-else:
-    print(server.server_address[1], flush=True)
-
-try:
-    server.serve_forever()
-except KeyboardInterrupt:
-    pass
-finally:
-    server.server_close()
-]=]
-
-local function write_file(path, content)
-  local file, err = io.open(path, "wb")
-  test.not_nil(file, err)
-  file:write(content)
-  file:close()
-end
 
 local function read_file(path)
   local file, err = io.open(path, "rb")
@@ -229,45 +15,72 @@ local function read_file(path)
   return content
 end
 
-local function python_command(script_path, port_path)
-  if PLATFORM == "Windows" then
-    return { "python", "-u", script_path, port_path }
+local function respond(server, status, headers, body)
+  body, headers = body or "", headers or {}
+  if not headers["Transfer-Encoding"] then headers["Content-Length"] = #body end
+  headers.Connection = "close"
+  local lines = { "HTTP/1.1 " .. status .. " Fixture" }
+  for key, value in pairs(headers) do
+    lines[#lines + 1] = key .. ": " .. value
   end
-  return { "python3", "-u", script_path, port_path }
+  server:write(table.concat(lines, "\r\n") .. "\r\n\r\n" .. body)
 end
 
-local function read_server_port(proc, port_path, label)
-  local deadline = system.get_time() + 5
-  while system.get_time() < deadline do
-    local file = io.open(port_path, "rb")
-    if file then
-      local content = file:read("*a")
-      file:close()
-      if content:find("^SKIP:") then
-        test.skip_now(label .. " test server cannot create local sockets")
-      end
-      local port = tonumber(content)
-      if port then
-        return port
-      end
-      if not proc:running() then
-        test.fail(label .. " test server wrote invalid port: " .. content, 2)
-      end
-    end
-    if not proc:running() then
-      break
-    end
-    coroutine.yield(0.01)
-  end
+local function json_response(server, value)
+  respond(server, 200, { ["Content-Type"] = "application/json" }, json.encode(value))
+end
 
-  proc:wait(1000, 0.01)
-  -- Read available stderr without waiting for a live child's stream to close.
-  local stderr = proc:read_stderr(65536) or ""
-  if stderr:find("Operation not permitted", 1, true) then
-    test.skip_now(label .. " test server cannot create local sockets")
+local function urldecode(value)
+  return (value:gsub("+", " "):gsub("%%(%x%x)", function(hex)
+    return string.char(tonumber(hex, 16))
+  end))
+end
+
+local function handle_request(server)
+  local method, target, headers = server:request()
+  local path, query_string = target:match("^([^?]*)%??(.*)$")
+  local query = {}
+  for key, value in query_string:gmatch("([^&=]+)=([^&]*)") do
+    query[urldecode(key)] = urldecode(value)
   end
-  local suffix = stderr ~= "" and (": " .. stderr) or ""
-  test.fail(label .. " test server did not report a port" .. suffix, 2)
+  local body = server:read(tonumber(headers["content-length"]) or 0)
+  if method == "GET" and path == "/json" then
+    json_response(server, {
+      method = method, path = path, query = query, header = headers["x-test"]
+    })
+  elseif method == "GET" and path == "/redirect" then
+    respond(server, 303, { Location = "/json?from=redirect" })
+  elseif method == "GET" and path == "/chunked" then
+    respond(server, 200, { ["Content-Type"] = "text/plain", ["Transfer-Encoding"] = "chunked" })
+    for _, chunk in ipairs { "hello ", "world" } do
+      server:write(string.format("%X\r\n%s\r\n", #chunk, chunk))
+      server:flush()
+      coroutine.yield(0.01)
+    end
+    server:write("0\r\n\r\n")
+  elseif method == "GET" and path == "/download" then
+    respond(server, 200, {
+      ["Content-Type"] = "application/octet-stream",
+      ["Content-Disposition"] = 'attachment; filename="payload.txt"'
+    }, "downloaded-data")
+  elseif method == "GET" and path == "/sse" then
+    respond(server, 200, {
+      ["Content-Type"] = "text/event-stream", ["Cache-Control"] = "no-cache"
+    }, ": comment\nid: 42\nevent: notice\nretry: 1500\ndata: hello\ndata: world\n\ndata: final\n\n")
+  elseif method == "HEAD" and path == "/head" then
+    respond(server, 204, { ["X-Head"] = "ok" })
+  elseif method == "OPTIONS" and path == "/options" then
+    respond(server, 204, { Allow = "GET, HEAD, OPTIONS, POST, PUT, DELETE, PATCH" })
+  elseif path == "/echo-body" then
+    local content_type = headers["content-type"]
+    json_response(server, {
+      method = method, content_type = content_type, body = body,
+      json = content_type and content_type:find("application/json", 1, true) and json.decode(body) or nil,
+      request_id = headers["x-request-id"]
+    })
+  else
+    respond(server, 404)
+  end
 end
 
 local function wait_until(predicate, timeout, message)
@@ -292,21 +105,8 @@ local function await_callback(start, timeout)
 end
 
 local function start_http_server(context)
-  local script_path = context.temp_root .. PATHSEP .. "http_test_server.py"
-  local port_path = context.temp_root .. PATHSEP .. "http_test_server.port"
-  write_file(script_path, HTTP_SERVER_SCRIPT)
-  context.server_script_paths[#context.server_script_paths + 1] = script_path
-
-  local proc = process.start(python_command(script_path, port_path), {
-    stdout = process.REDIRECT_PIPE,
-    stderr = process.REDIRECT_PIPE,
-  })
-  test.not_nil(proc)
-
-  context.server_processes[#context.server_processes + 1] = proc
-
-  local port = read_server_port(proc, port_path, "HTTP")
-  return "http://127.0.0.1:" .. port
+  context.server = Server.new(handle_request)
+  return "http://127.0.0.1:" .. context.server.port
 end
 
 test.describe("http", function()
@@ -318,29 +118,12 @@ test.describe("http", function()
     local ok, err = common.mkdirp(temp_root)
     test.ok(ok, err)
     context.temp_root = temp_root
-    context.server_processes = {}
-    context.server_script_paths = {}
   end)
 
   test.after_each(function(context)
-    for i = #context.server_processes, 1, -1 do
-      local proc = context.server_processes[i]
-      if proc and proc:running() then
-        proc:terminate()
-        proc:wait(1000, 0.01)
-        if proc:running() then
-          proc:kill()
-          proc:wait(1000, 0.01)
-        end
-      end
-    end
-
-    for i = #context.server_script_paths, 1, -1 do
-      local script_path = context.server_script_paths[i]
-      if script_path and system.get_file_info(script_path) then
-        local ok, err = os.remove(script_path)
-        test.ok(ok, err)
-      end
+    if context.server then
+      context.server:close()
+      test.is_nil(context.server.error, context.server.error)
     end
 
     if context.temp_root and system.get_file_info(context.temp_root) then
