@@ -1,5 +1,5 @@
 [wrap-git]
 url = https://github.com/pragtical/widget.git
-revision = c9b106dbbcfd217944c63fb46279df4a8a3cddf7
+revision = 68180159679dd642e95cfe38eccaa9deb2ff9994
 depth = 1
 patch_directory = widget

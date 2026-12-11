@@ -155,7 +155,7 @@ test.describe("search_ui mouse selection", function()
 
   for _, position in ipairs { "top", "bottom", "right" } do
     for i, field in ipairs { "Find", "Replace" } do
-      test.test(position .. " " .. field .. " focus styling follows the keyboard target", function(context)
+      test.test(position .. " " .. field .. " focus cues follow keyboard navigation", function(context)
         ui:hide()
         config.plugins.search_ui.position = position
         core.set_active_view(context.view)
@@ -169,7 +169,7 @@ test.describe("search_ui mouse selection", function()
         core.root_view:update()
         test.equal(core.active_view, input.textview)
         test.ok(input.active)
-        test.equal(input.border.color, style.caret)
+        test.equal(input.border.color, style.text)
         input.textview.doc:set_selection(1, 3, 1, 5)
         local selection = { input.textview.doc:get_selection() }
 
@@ -192,8 +192,11 @@ test.describe("search_ui mouse selection", function()
         core.root_view:update()
         test.equal(core.active_view, input.textview)
         test.ok(input.active)
-        test.equal(input.border.color, style.caret)
+        test.equal(input.border.color, style.text)
         test.same({ input.textview.doc:get_selection() }, selection)
+        core.on_event("keypressed", "left")
+        core.root_view:update()
+        test.equal(input.border.color, style.caret)
       end)
     end
   end
