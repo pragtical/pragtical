@@ -1,9 +1,6 @@
 name: Build Rolling
 
 on:
-  # Temporary: test rolling builds and packages before merging.
-  pull_request:
-
   push:
     branches:
       - 'master'
@@ -15,7 +12,7 @@ permissions:
 
 jobs:
   release:
-    name: Prepare Release
+    name: Create Release
     runs-on: ubuntu-22.04
     outputs:
       upload_url: ${{ steps.create_release.outputs.upload_url }}
@@ -28,14 +25,12 @@ jobs:
         id: tag
         run: echo "version=rolling" >> "$GITHUB_OUTPUT"
       - name: Update Tag
-        if: ${{ github.event_name != 'pull_request' }}
         uses: richardsimko/update-tag@v3
         with:
           tag_name: ${{ steps.tag.outputs.version }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Create Release
-        if: ${{ github.event_name != 'pull_request' }}
         id: create_release
         uses: softprops/action-gh-release@v3
         with:
@@ -120,7 +115,6 @@ jobs:
           --version ${INSTALL_REF} --nobuild --release
           --update-channel rolling
       - name: Upload Files
-        if: ${{ github.event_name != 'pull_request' }}
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.release.outputs.version }}
@@ -130,75 +124,27 @@ jobs:
             pragtical-${{ env.INSTALL_REF }}-linux-${{ matrix.config.arch }}-portable.tar.gz
             Pragtical-${{ env.INSTALL_REF }}-${{ matrix.config.arch }}.AppImage
             Pragtical-${{ env.INSTALL_REF }}-${{ matrix.config.arch }}.AppImage.zsync
-      - name: Upload PR Artifacts
-        if: ${{ github.event_name == 'pull_request' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: Linux ${{ matrix.config.arch }}
-          path: |
-            pragtical-${{ env.INSTALL_REF }}-linux-${{ matrix.config.arch }}-portable.tar.gz
-            Pragtical-${{ env.INSTALL_REF }}-${{ matrix.config.arch }}.AppImage
-            Pragtical-${{ env.INSTALL_REF }}-${{ matrix.config.arch }}.AppImage.zsync
-          if-no-files-found: error
 
   build_macos:
-    name: macOS
+    name: macOS (Linux cross-build)
     needs: release
     strategy:
       matrix:
-        config:
-          - arch: x86_64
-            image: macos-15
-          - arch: arm64
-            image: macos-15
-    runs-on: ${{ matrix.config.image }}
+        arch: [x86_64, arm64]
+    runs-on: ubuntu-24.04
     env:
-      CC: clang
-      CXX: clang++
-      CROSS_ARCH: ${{ matrix.config.arch == 'x86_64' && 'x86_64' || '' }}
+      INSTALL_NAME: pragtical-${{ needs.release.outputs.version }}-macos-${{ matrix.arch }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
         with: { fetch-depth: 0 }
-      - name: System Information
-        run: |
-          system_profiler SPSoftwareDataType
-          bash --version
-          gcc -v
-          xcodebuild -version
-      - name: Set Environment Variables
-        run: |
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "INSTALL_REF=${{ needs.release.outputs.version }}" >> "$GITHUB_ENV"
-          echo "INSTALL_NAME=pragtical-${{ needs.release.outputs.version }}-macos-${{ matrix.config.arch }}" >> "$GITHUB_ENV"
-      - name: Enable Rosetta for x86_64
-        if: ${{ matrix.config.arch == 'x86_64' }}
-        run: |
-          if ! /usr/bin/arch -x86_64 /usr/bin/true; then
-            sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
-          fi
-      - name: Python Setup
-        uses: actions/setup-python@v7
+      - name: Build macOS packages
+        uses: ./.github/actions/macos-build
         with:
-          python-version: 3.9
-      - name: Setup cmake
-        uses: jwlawson/actions-setup-cmake@v2
-      - name: Install Dependencies
-        run: bash scripts/install-dependencies.sh --debug
-      - name: Build
-        run: |
-          bash scripts/build.sh --bundle --debug --forcefallback --lto --pgo
-          source scripts/common.sh
-          test "$(lipo -archs "$(get_default_build_dir)/src/pragtical")" = "${{ matrix.config.arch }}"
-      - name: Run Tests
-        run: |
-          source scripts/common.sh
-          SDL_VIDEO_DRIVER=dummy SDL_AUDIO_DRIVER=dummy ./scripts/run-local "$(get_default_build_dir)" test scripts/lua/tests
-      - name: Create DMG Image
-        run: |
-          bash scripts/package.sh --version ${INSTALL_REF} --debug --addons --dmg --release
+          arch: ${{ matrix.arch }}
+          configuration: rolling
+          version: ${{ needs.release.outputs.version }}
       - name: Upload Files
-        if: ${{ github.event_name != 'pull_request' }}
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.release.outputs.version }}
@@ -206,13 +152,6 @@ jobs:
           prerelease: true
           files: |
             ${{ env.INSTALL_NAME }}.dmg
-      - name: Upload PR Artifacts
-        if: ${{ github.event_name == 'pull_request' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: macOS DMG ${{ matrix.config.arch }}
-          path: ${{ env.INSTALL_NAME }}.dmg
-          if-no-files-found: error
 
   build_windows_msvc:
     name: Windows (MSVC)
@@ -228,7 +167,6 @@ jobs:
           configuration: rolling
           version: ${{ needs.release.outputs.version }}
       - name: Upload Files
-        if: ${{ github.event_name != 'pull_request' }}
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.release.outputs.version }}
@@ -237,12 +175,3 @@ jobs:
           files: |
             artifacts/windows/*.zip
             artifacts/windows/*-setup.exe
-      - name: Upload PR Artifacts
-        if: ${{ github.event_name == 'pull_request' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: Windows MSVC x64
-          path: |
-            artifacts/windows/*.zip
-            artifacts/windows/*-setup.exe
-          if-no-files-found: error

@@ -1,0 +1,67 @@
+name: Cross-build macOS packages
+description: Build Intel or Apple Silicon bundles on Linux and create signed DMGs
+inputs:
+  arch:
+    description: Target architecture (x86_64 or arm64)
+    required: true
+  configuration:
+    description: Build configuration (pr, rolling, or release)
+    required: true
+  version:
+    description: Version used in package filenames
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Python Setup
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.x'
+    - name: Install Dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y clang llvm lld ninja-build cmake pkg-config xorriso zlib1g-dev
+        python -m pip install 'meson>=1.12' 'ds_store==1.3.1' 'mac_alias==2.2.3'
+    - name: Setup OSXCross and macOS SDK
+      uses: mbround18/setup-osxcross@8d91ad5a7ea8d0a4e47e1ff06f60f6889a9d2a1c # v3
+      env:
+        BUILD_FLAVOR: llvm
+        ENABLE_ARCHS: arm64 x86_64
+        ENABLE_REPLACEMENT_LIPO: '0'
+        DEFAULT_DEPLOYMENT_TARGET: '10.11'
+      with:
+        osx-version: '15.5'
+    - name: Install Packaging Tools
+      shell: bash
+      run: |
+        printf '%s  %s\n' \
+          c15cf0f3f17d714d1aa5a642da8e118db53d79429eb015771ba816aa7c6c1cbd \
+          "$OSXCROSS_TARGET/../tarballs/MacOSX15.5.sdk.tar.xz" | sha256sum -c -
+        bash scripts/install-macos-tools.sh "$RUNNER_TEMP/macos-tools"
+        echo "$RUNNER_TEMP/macos-tools/bin" >> "$GITHUB_PATH"
+    - name: Build macOS Bundle
+      shell: bash
+      env:
+        MACOS_ARCH: ${{ inputs.arch }}
+        BUILD_CONFIGURATION: ${{ inputs.configuration }}
+        CC: clang
+        CXX: clang++
+      run: |
+        flags=(--bundle --debug --forcefallback --lto
+          --cross-platform macos --cross-arch "$MACOS_ARCH"
+          --cross-file "resources/cross/macos-osxcross-$MACOS_ARCH.ini")
+        if [[ "$BUILD_CONFIGURATION" == release ]]; then
+          flags+=(--release)
+        fi
+        export SDKROOT="$(xcrun --show-sdk-path)"
+        bash scripts/build.sh "${flags[@]}"
+        test "$(llvm-lipo -archs "build-macos-$MACOS_ARCH/src/pragtical" | xargs)" = "$MACOS_ARCH"
+    - name: Create DMG Image
+      shell: bash
+      env:
+        MACOS_ARCH: ${{ inputs.arch }}
+        PACKAGE_VERSION: ${{ inputs.version }}
+      run: |
+        bash scripts/package.sh --version "$PACKAGE_VERSION" --debug --addons --dmg --release \
+          --cross-platform macos --cross-arch "$MACOS_ARCH"
