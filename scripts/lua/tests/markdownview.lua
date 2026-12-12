@@ -292,6 +292,30 @@ tags = ["markdown", "tutorial", "web"]
     test.equal(text_lines[5], "Release Notes")
   end)
 
+  local function rendered_text_of(markdown)
+    local view = MarkdownView(markdown)
+    view.size.x = 640
+    view.size.y = 240
+    local pieces = {}
+    for _, command in ipairs(view:ensure_layout().commands) do
+      for _, fragment in ipairs(command.fragments or {}) do
+        pieces[#pieces + 1] = fragment.text or ""
+      end
+    end
+    return table.concat(pieces)
+  end
+
+  test.test("keeps a backslash that does not escape punctuation", function()
+    local rendered = rendered_text_of("### App\\Http\\Kernel")
+    test.ok(rendered:find("App\\Http\\Kernel", 1, true) ~= nil, rendered)
+  end)
+
+  test.test("drops a backslash that escapes punctuation", function()
+    local rendered = rendered_text_of("\\*not emphasis\\* and \\\\")
+    test.ok(rendered:find("*not emphasis* and \\", 1, true) ~= nil, rendered)
+    test.ok(rendered:find("\\\\", 1, true) == nil, rendered)
+  end)
+
   test.test("appends markdown incrementally at block boundaries", function()
     local view = MarkdownView("# One\n\nFirst paragraph.\n\n")
     local before_blocks = view.blocks
