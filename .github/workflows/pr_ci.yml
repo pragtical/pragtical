@@ -82,6 +82,19 @@ jobs:
           path: ${{ env.INSTALL_NAME }}.dmg
           if-no-files-found: error
 
+      - name: Setup pdlinux
+        if: matrix.arch == 'x86_64'
+        uses: ./.github/actions/setup-pdlinux
+      - name: Run macOS Tests
+        if: matrix.arch == 'x86_64'
+        run: bash scripts/run-macos-tests.sh Pragtical.app
+      - name: Upload Test Logs
+        if: always() && matrix.arch == 'x86_64'
+        uses: actions/upload-artifact@v7
+        with:
+          name: macOS test logs x86_64
+          path: ${{ runner.temp }}/macos-test-logs/
+
   build_windows_msvc:
     name: Windows (MSVC)
     runs-on: windows-2022
