@@ -1,0 +1,31 @@
+name: Setup pdlinux
+description: Prepare a cached PureDarwin runtime for macOS tests on Linux
+runs:
+  using: composite
+  steps:
+    - name: Install Dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y gcc libc6-dev curl e2fsprogs p7zip-full zstd
+    - name: Restore Runtime
+      id: cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ runner.temp }}/pdlinux
+        key: pdlinux-ubuntu-24.04-x86_64-${{ hashFiles('scripts/setup-pdlinux.sh') }}
+    - name: Prepare Runtime
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash scripts/setup-pdlinux.sh "$RUNNER_TEMP/pdlinux"
+    - name: Save Runtime
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ runner.temp }}/pdlinux
+        key: ${{ steps.cache.outputs.cache-primary-key }}
+    - name: Set Runtime Paths
+      shell: bash
+      run: |
+        echo "PDLINUX_ROOT=$RUNNER_TEMP/pdlinux/root" >> "$GITHUB_ENV"
+        echo "PDLINUX_BIN=$RUNNER_TEMP/pdlinux/bin/pdlinux" >> "$GITHUB_ENV"
