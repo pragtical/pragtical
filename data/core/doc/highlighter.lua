@@ -109,6 +109,7 @@ end
 
 function Highlighter:insert_notify(line, n)
   self:invalidate(line)
+  if n == 0 then return end
   local blanks = { }
   for i = 1, n do
     blanks[i] = false
@@ -118,6 +119,7 @@ end
 
 function Highlighter:remove_notify(line, n)
   self:invalidate(line)
+  if n == 0 then return end
   common.splice(self.lines, line, n)
 end
 

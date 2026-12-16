@@ -309,6 +309,41 @@ test.describe("core.doc", function()
     end
   end)
 
+  test.test("replaces selections in both directions and restores them on undo", function(context)
+    local doc = track_doc(context, Doc())
+    doc.lines = { "abc abc\n", "keep\n", "abc!\n" }
+    doc:set_selection(1, 4, 1, 1)
+    doc:add_selection(3, 4, 3, 1)
+    doc:add_selection(1, 5, 1, 8)
+
+    doc:text_input("é")
+    test.same(doc.lines, { "é é\n", "keep\n", "é!\n" })
+    test.same(doc.selections, { 1, 3, 1, 3,  1, 6, 1, 6,  3, 3, 3, 3 })
+    doc:undo()
+    test.same(doc.lines, { "abc abc\n", "keep\n", "abc!\n" })
+    test.same(doc.selections, { 1, 4, 1, 1,  1, 5, 1, 8,  3, 4, 3, 1 })
+    test.equal(doc.last_selection, 2)
+    doc:redo()
+    test.same(doc.lines, { "é é\n", "keep\n", "é!\n" })
+    test.same({ doc:get_selection() }, { 1, 6, 1, 6 })
+  end)
+
+  test.test("adjusts cursors moved to another line by an edit hook", function(context)
+    local doc = track_doc(context, Doc())
+    doc.lines = { "a\n", "b\n", "c\n", "d\n" }
+    for line = 2, 4 do doc:add_selection(line, 1) end
+    function doc:on_text_change()
+      -- Typing proceeds backwards. Move the first cursor to line 3
+      -- just before the original cursor on that line inserts its text.
+      self:set_selections(1, 3, 2)
+      self.on_text_change = nil
+    end
+
+    doc:text_input("x")
+    test.same(doc.lines, { "a\n", "xb\n", "xcx\n", "xd\n" })
+    test.same(doc.selections, { 3, 4, 3, 4,  2, 2, 2, 2,  3, 2, 3, 2,  4, 2, 4, 2 })
+  end)
+
   test.test("uses a custom extension without naming the document", function(context)
     config.new_file_extension = ".lua"
     config.new_file_extension_mode = "configured"
