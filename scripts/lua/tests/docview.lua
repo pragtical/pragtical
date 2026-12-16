@@ -136,6 +136,76 @@ test.describe("docview caret deadlines", function()
 end)
 
 test.describe("docview", function()
+  test.test("visible selections keep their indices and ranges crossing the viewport", function()
+    local view = make_view("a\n")
+    for i = 2, 10 do view.doc.lines[i] = "b\n" end
+    view.doc:set_selection(1, 1)
+    view.doc:add_selection(8, 1, 3, 1)
+    view.doc:add_selection(10, 1)
+    view.draw_selection_iter = view:visible_selection_iterator(5, 6)
+    local visible = {}
+    for idx, line, _, anchor in view:get_draw_selections(true) do
+      visible[#visible + 1] = { idx, line, anchor }
+    end
+    test.same(visible, { { 2, 3, 8 } })
+    local count = 0
+    function view.v_scrollbar:draw_marker(_, _, _, kind)
+      if kind == "caret" then count = count + 1 end
+    end
+    view:draw_scrollbar_markers(view.v_scrollbar)
+    test.equal(count, 3)
+    view.doc:on_close()
+  end)
+
+  test.test("scrollbar markers follow wraps, folds and the active end of each selection", function()
+    local view = make_view("abcdef\n")
+    view.doc.lines = { "abcdef\n", "hidden\n", "tail\n" }
+    function view:get_line_wraps(line) if line == 1 then return { 1, 4 } end end
+    function view:get_hidden_lines() return { [2] = true } end
+    view.doc:set_selection(1, 5, 1, 2)
+    view.doc:add_selection(3, 1)
+    local marks, lh, pad = {}, view:get_line_height(), style.padding.y
+    local bar = view.v_scrollbar
+    function bar:draw_marker(start, finish, color, kind)
+      if kind == "caret" then test.equal(color, style.caret) end
+      if kind == "selection" then test.equal(color, style.selection) end
+      marks[#marks + 1] = { start, finish, kind }
+    end
+    view:draw_scrollbar_markers(bar)
+    view:draw_line_marker(bar, 2, style.error)
+    view:draw_line_marker(bar, 2, style.warn, 3)
+    test.same(marks, {
+      { pad, pad + 2 * lh, "selection" },
+      { pad + 1.5 * lh, pad + 1.5 * lh, "caret" },
+      { pad + 2.5 * lh, pad + 2.5 * lh, "caret" },
+      { pad + 2 * lh, pad + 3 * lh }
+    })
+    view.doc:on_close()
+  end)
+
+  test.test("scrollbars merge overlapping markers per draw and clip both axes", function()
+    local view = make_view("line\n")
+    view.v_scrollbar:set_size(10, 20, 300, 200, 1000)
+    view.h_scrollbar:set_size(10, 20, 300, 200, 1000)
+    local extra = true
+    function view:draw_scrollbar_markers(bar)
+      bar:draw_marker(999, 1000, style.error)
+      if extra then bar:draw_marker(950, 1000, style.error) end
+    end
+    with_draw_rect(function(calls)
+      view:draw_scrollbar()
+      test.equal(#calls, 4)
+      test.near(calls[2].y + calls[2].h, 220)
+      test.near(calls[4].x + calls[4].w, 310)
+      extra = false
+      view:draw_scrollbar()
+      test.equal(#calls, 8)
+      test.ok(calls[6].h < calls[2].h)
+      test.ok(calls[8].w < calls[4].w)
+    end)
+    view.doc:on_close()
+  end)
+
   test.test("caret widths and mouse hits measure complete graphemes", function()
     for _, prefix in ipairs { "", string.rep("x", 600) } do
       local view = make_view(prefix .. "☺️ ☹️ ☠️\n")
@@ -459,6 +529,27 @@ test.describe("docview centering", function()
     local view = make_tall_view(200)
     view:scroll_to_line(100, false, true)
     test.ok(center_error(view, 100) <= 1)
+  end)
+
+  test.test("line markers stay centered on a minimum-size thumb throughout the file", function()
+    local view = make_tall_view(1000)
+    local bar = view.v_scrollbar
+    bar.minimum_thumb_size = 40
+    for _, line in ipairs { 50, 500, 950 } do
+      view.doc:set_selection(line, 1)
+      view:scroll_to_line(line, false, true)
+      view:update_scrollbar()
+      local _, y, _, h = bar:get_thumb_rect()
+      with_draw_rect(function(calls)
+        bar:draw(view)
+        local caret = calls[#calls]
+        test.near(caret.y + caret.h / 2, y + h / 2)
+        view:draw_line_marker(bar, line, style.error)
+        local mark = calls[#calls]
+        test.near(mark.y + mark.h / 2, y + h / 2)
+      end)
+    end
+    view.doc:on_close()
   end)
 
   test.test("scroll_to_line centers the wrapped row containing col", function()

@@ -704,11 +704,11 @@ function DocView:get_col_x_offset(line, col, line_end)
 end
 
 local old_draw_line_text = DocView.draw_line_text
-local function get_search_selections(doc, line)
+local function get_search_selections(view, line)
   local selections = {}
-  for _, line1, col1, line2, col2 in doc:get_selections(true) do
+  for _, line1, col1, line2, col2 in view:get_draw_selections(true) do
     if line == line1 and line <= line2
-      and doc:is_search_selection(line1, col1, line2, col2)
+      and view.doc:is_search_selection(line1, col1, line2, col2)
     then
       selections[#selections + 1] = { start = col1, stop = col2 }
     end
@@ -733,7 +733,7 @@ function DocView:draw_line_text(line, x, y)
   local idx, _, count = get_line_idx_col_count(self, line)
   local total_offset = 1
   local _, indent_size = self.doc:get_indent_info()
-  local search_selections = get_search_selections(self.doc, line)
+  local search_selections = get_search_selections(self, line)
   default_font:set_tab_size(indent_size)
   for _, type, text in self.doc.highlighter:each_token(line) do
     local color = style.syntax[type] or style.syntax["normal"]
@@ -782,7 +782,7 @@ function DocView:draw_line_body(line, x, y)
   if not self.wrapped_settings then return old_draw_line_body(self, line, x, y) end
   local lh = self:get_line_height()
   local idx0, _, count = get_line_idx_col_count(self, line)
-  for lidx, line1, col1, line2, col2 in self.doc:get_selections(true) do
+  for lidx, line1, col1, line2, col2 in self:get_draw_selections(true) do
     if line >= line1 and line <= line2 then
       local selection_color = style.selection
       if self.doc:is_search_selection(line1, col1, line2, col2) then
@@ -815,7 +815,7 @@ function DocView:draw_line_body(line, x, y)
     end
   end
   local draw_highlight = nil
-  for lidx, line1, col1, line2, col2 in self.doc:get_selections(true) do
+  for lidx, line1, col1, line2, col2 in self:get_draw_selections(true) do
     -- draw line highlight if caret is on this line
     if draw_highlight ~= false and config.highlight_current_line
     and line1 == line and core.active_view == self then

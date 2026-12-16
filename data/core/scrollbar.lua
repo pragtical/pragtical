@@ -42,6 +42,9 @@ local Object = require "core.object"
 ---@field rect core.scrollbar.rect Bounding box of the owning view
 ---@field normal_rect core.scrollbar.normal_rect Normalized coordinate system rect
 ---@field percent number Scroll position [0-1]
+---@field marker_scale number? Track pixels per content pixel while drawing markers
+---@field marker_first_line integer? First document line shown by a partial minimap
+---@field marker_last_line integer? Last document line shown by a partial minimap
 ---@field dragging boolean True when user is dragging the thumb
 ---@field drag_start_offset number Offset from thumb top when drag started
 ---@field hovering core.scrollbar.hovering What parts are currently hovered
@@ -449,11 +452,84 @@ function Scrollbar:draw_thumb()
 end
 
 
----Draw the complete scrollbar (track and thumb).
+local function paint_marker(self, start, finish, color)
+  local x, y, w = self:_get_track_rect_normal()
+  local h = finish - start
+  -- Leave the thumb visible through large blocks of markers.
+  if h >= (self.minimum_thumb_size or style.minimum_thumb_size) then
+    if (color[4] or 255) > 160 then color = { color[1], color[2], color[3], 160 } end
+  end
+  x, y, w, h = self:normal_to_real(x, y + start, w, h)
+  renderer.draw_rect(x, y, w, h, color)
+end
+
+
+-- Use the same travel as a track click. On long documents the minimum
+-- thumb size shortens that travel compared to a proportional thumb.
+local function marker_scale(self)
+  local nr = self.normal_rect
+  local _, _, _, thumb = self:_get_thumb_rect_normal()
+  if thumb >= nr.along_size then return nr.along_size / nr.scrollable end
+  return (nr.along_size - thumb) / (nr.scrollable - nr.along_size)
+end
+
+---Draw a point or range in content pixels along the scrolling axis.
+---The origin is the start of the content, independent of the current scroll.
+---Consecutive overlapping markers using the same color table are combined.
+---@param start_offset number
+---@param end_offset number Exclusive. Use the start offset for a thin marker.
+---@param color renderer.color
+---@param kind? "caret"|"selection" Marker type for custom scrollbars.
+function Scrollbar:draw_marker(start_offset, end_offset, color, kind)
+  local nr = self.normal_rect
+  local size, h = nr.scrollable, nr.along_size
+  if h <= 0 or size <= h or size == math.huge or end_offset < 0
+    or start_offset > size or end_offset < start_offset then return end
+  local scale = self.marker_scale or marker_scale(self)
+  local first, last = math.max(0, start_offset), math.min(size, end_offset)
+  -- Keep the midpoint aligned with the thumb center even when a thin
+  -- marker needs extra pixels to be visible.
+  local center = h / 2 + ((first + last) / 2 - size / 2) * scale
+  local height = math.min(h, math.max(common.round(2 * SCALE), (last - first) * scale))
+  local start = common.clamp(center - height / 2, 0, h - height)
+  local finish = start + height
+
+  -- Combine consecutive overlapping markers without storing a list or
+  -- reordering different colors. Direct calls outside draw() paint immediately.
+  if not self.marker_scale then
+    paint_marker(self, start, finish, color)
+    return
+  end
+  if self.marker_color then
+    if self.marker_color == color and start <= self.marker_end
+      and finish >= self.marker_start then
+      self.marker_start = math.min(self.marker_start, start)
+      self.marker_end = math.max(self.marker_end, finish)
+      return
+    end
+    paint_marker(self, self.marker_start, self.marker_end, self.marker_color)
+  end
+  self.marker_start, self.marker_end, self.marker_color = start, finish, color
+end
+
+
+---Draw the complete scrollbar and any markers supplied by its view.
 ---Call this from the owning view's draw() method.
-function Scrollbar:draw()
+---@param view? core.view
+function Scrollbar:draw(view)
+  local _, _, w, h = self:_get_track_rect_normal()
+  if w <= 0 or h <= 0 then return end
   self:draw_track()
   self:draw_thumb()
+  if view then
+    self.marker_scale = marker_scale(self)
+    view:draw_scrollbar_markers(self)
+    self.marker_scale = nil
+    if self.marker_color then
+      paint_marker(self, self.marker_start, self.marker_end, self.marker_color)
+      self.marker_color = nil
+    end
+  end
 end
 
 return Scrollbar

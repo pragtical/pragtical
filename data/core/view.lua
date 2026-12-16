@@ -1066,11 +1066,19 @@ function View:draw_background(color)
 end
 
 
+---Draw markers over a visible scrollbar. Override to add content indicators.
+---Supply the current markers each draw. Removing one from the provider
+---clears it on the next redraw without affecting overlapping markers.
+---@param scrollbar core.scrollbar Check its direction for vertical or horizontal markers.
+function View:draw_scrollbar_markers(scrollbar)
+end
+
+
 ---Draw the view's scrollbars.
 ---Commonly called at the end of draw() methods.
 function View:draw_scrollbar()
-  self.v_scrollbar:draw()
-  self.h_scrollbar:draw()
+  self.v_scrollbar:draw(self)
+  self.h_scrollbar:draw(self)
 end
 
 

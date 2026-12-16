@@ -263,14 +263,14 @@ test.describe("diffview line wrapping", function()
     if not ok then error(err, 0) end
 
     view:update_scrollbar()
-    a:update_scrollbar()
-    view.doc_view_b:update_scrollbar()
     local layout = view:get_aligned_layout()
-    local _, track_y, _, track_h = a.v_scrollbar:get_track_rect()
-    local scrollable = a:get_scrollable_size()
+    -- Center the left pane on the start of the modified row. Its thumb
+    -- should point to the same position as the shared diff marker.
     local start_y = style.padding.y + layout.a.starts[3] * layout.line_height
-    local expected_marker_y = track_y
-      + math.min(1, start_y / math.max(1, scrollable)) * track_h
+    a.scroll.y = start_y - a.size.y / 2
+    a:update_scrollbar()
+    local _, thumb_y, _, thumb_h = a.v_scrollbar:get_thumb_rect()
+    local expected_marker_y = thumb_y + thumb_h / 2
     with_renderer_calls(function(rects)
       view:draw_scrollbar()
       local found = false
