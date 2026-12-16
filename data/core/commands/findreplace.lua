@@ -224,30 +224,61 @@ local function is_in_any_selection(line, col)
   return false
 end
 
-local function select_add_next(all)
-  local il1, ic1
-  for _, l1, c1, l2, c2 in doc():get_selections(true, true) do
-    if not il1 then
-      il1, ic1 = l1, c1
+local function select_add_next()
+  local target = doc()
+  for _, l1, c1, l2, c2 in target:get_selections(true, true) do
+    local text = target:get_text(l1, c1, l2, c2)
+    l1, c1, l2, c2 = search.find(target, l2, c2, text, {
+      wrap = true, no_case = config.select_add_next_no_case
+    })
+    if l2 and not is_in_any_selection(l2, c2) then
+      core.active_view:ensure_line_visible(l1)
+      target:add_selection(l2, c2, l1, c1)
+      core.active_view:scroll_to_make_visible(l2, c2)
+      return
     end
-    local text = doc():get_text(l1, c1, l2, c2)
-    repeat
-      l1, c1, l2, c2 = search.find(
-        doc(), l2, c2, text,
-        { wrap = true, no_case = config.select_add_next_no_case }
-      )
-      if l1 == il1 and c1 == ic1 then break end
-      if l2 and not is_in_any_selection(l2, c2) then
-        core.active_view:ensure_line_visible(l1)
-        doc():add_selection(l2, c2, l1, c1)
-        if not all then
-          core.active_view:scroll_to_make_visible(l2, c2)
-          return
-        end
-      end
-    until not all or not l2
-    if all then break end
   end
+end
+
+local function select_add_all()
+  local target = doc()
+  local text = target:get_selection_text(1)
+  local options = { no_case = config.select_add_next_no_case }
+  local selections, last_added = {}
+  local line, col = 1, 1
+
+  -- Merge matches with the original selections in document order. This
+  -- avoids scanning and shifting the growing selection list for every hit.
+  local function collect_until(stop_line, stop_col)
+    while line do
+      local l1, c1, l2, c2 = search.find(target, line, col, text, options)
+      if not l1 or l2 == line and c2 <= col then
+        line = nil
+        return
+      end
+      if stop_line and (l2 > stop_line or l2 == stop_line and c2 > stop_col) then
+        return
+      end
+      core.active_view:ensure_line_visible(l1)
+      selections[#selections + 1] = { l2, c2, l1, c1 }
+      last_added = #selections
+      line, col = l2, c2
+    end
+  end
+
+  for _, l1, c1, l2, c2, swap in target:get_selections(true) do
+    collect_until(l1, c1)
+    selections[#selections + 1] = { l1, c1, l2, c2, swap }
+    if line then line, col = l2, c2 end
+  end
+  -- A wrapped search ends at the last new match before the final selection.
+  local wrapped = last_added
+  collect_until()
+  if not last_added then return end
+  for i, selection in ipairs(selections) do
+    target:set_selections(i, table.unpack(selection))
+  end
+  target.last_selection = wrapped or last_added
 end
 
 local function select_next(reverse)
@@ -283,7 +314,7 @@ command.add(has_unique_selection, {
   ["find-replace:select-next"] = select_next,
   ["find-replace:select-previous"] = function() select_next(true) end,
   ["find-replace:select-add-next"] = select_add_next,
-  ["find-replace:select-add-all"] = function() select_add_next(true) end
+  ["find-replace:select-add-all"] = select_add_all
 })
 
 command.add("core.docview!", {
