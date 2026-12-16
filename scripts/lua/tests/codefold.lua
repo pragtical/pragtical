@@ -1358,6 +1358,34 @@ test.describe("codefold - virtual line mapping", function()
     test.is_nil(view.cf_unfold_map[3])
   end)
 
+  test.test("looks up views once per multicursor edit", function()
+    require "plugins.codefold"
+    local view = make_docview { "a\n", "b\n" }
+    local doc = view.doc
+    doc:set_selection(1, 2, 1, 1)
+    doc:add_selection(2, 2, 2, 1)
+
+    local previous = core.get_views_referencing_doc
+    local views, lookups = { view }, 0
+    core.get_views_referencing_doc = function(target)
+      if target ~= doc then return previous(target) end
+      lookups = lookups + 1
+      return views
+    end
+    local ok, err = pcall(function()
+      doc:text_input("x")
+      test.equal(lookups, 1)
+      test.equal(view.cf_invalidated_from, 1)
+      views = { DocView(doc) }
+      doc:text_input("y")
+      test.equal(lookups, 2)
+      test.equal(views[1].cf_invalidated_from, 1)
+    end)
+    core.get_views_referencing_doc = previous
+    doc:on_close()
+    if not ok then error(err, 0) end
+  end)
+
   test.test("document edits debounce fold recalculation", function()
     require "plugins.codefold"
 

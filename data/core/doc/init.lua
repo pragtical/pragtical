@@ -9,6 +9,7 @@ local tokenizer = require "core.tokenizer"
 
 ---@class core.doc : core.object
 ---@field suggested_extension? string Extension hint for an untitled document.
+---@field multicursor_edit? table Temporary state shared by the raw hooks of one ordered edit.
 local Doc = Object:extend()
 
 function Doc:__tostring() return "Doc" end
@@ -55,6 +56,7 @@ function Doc:reset()
   self.clean_change_id = self.change_id
   self.edit_depth = 0
   self.edit_start = nil
+  self.multicursor_edit = nil
   self.replaying, self.replay_change_id = nil, nil
   self.highlighter = Highlighter(self)
   self.overwrite = false
@@ -492,6 +494,10 @@ function Doc:set_selections(idx, line1, col1, line2, col2, swap, rm)
   line1, col1 = self:sanitize_position(line1, col1)
   line2, col2 = self:sanitize_position(line2 or line1, col2 or col1)
   local i = (idx - 1) * 4 + 1
+  if self.multicursor_edit and (self.selections[i] ~= line1
+    or line1 ~= line2 or rm and rm ~= 4) then
+    self.multicursor_edit = nil
+  end
   if rm == nil or rm == 4 then
     self.selections[i], self.selections[i + 1] = line1, col1
     self.selections[i + 2], self.selections[i + 3] = line2, col2
@@ -528,6 +534,34 @@ function Doc:set_selection(line1, col1, line2, col2, swap)
   self.last_selection = 1
 end
 
+-- Check line order once per edit. Same-line changes can move columns or
+-- remove cursors without changing the order of the remaining lines.
+local function prepare_multicursor_edit(self)
+  local s = self.selections
+  if #s <= 4 then return end
+  for i = 1, #s, 4 do
+    if s[i] ~= s[i + 2] or i > 1 and s[i] < s[i - 4] then return end
+  end
+  return { selections = s }
+end
+
+-- First flat selection index on or after this line.
+local function first_selection_on_line(s, line)
+  local low, high = 0, #s / 4
+  while low < high do
+    local mid = math.floor((low + high) / 2)
+    if s[mid * 4 + 1] < line then low = mid + 1 else high = mid end
+  end
+  return low * 4 + 1
+end
+
+local function selection_range(self, line)
+  local s = self.selections
+  local edit = self.multicursor_edit
+  if not edit or edit.selections ~= s or s[1] == s[#s - 1] then return 1, #s end
+  return first_selection_on_line(s, line), first_selection_on_line(s, line + 1) - 1
+end
+
 function Doc:merge_cursors(idx)
   -- Most selections have ordered heads. Compact these without a quadratic
   -- duplicate search; reversed or overlapping ranges retain the general path.
@@ -555,8 +589,15 @@ function Doc:merge_cursors(idx)
     end
   end
   local table_index = idx and (idx - 1) * 4 + 1
+  local first = 1
+  local edit = self.multicursor_edit
+  if idx and edit and edit.selections == self.selections then
+    local line = self.selections[table_index]
+    if not line or line ~= self.selections[table_index - 4] then return end
+    first = first_selection_on_line(self.selections, line)
+  end
   for i = (table_index or (#self.selections - 3)), (table_index or 5), -4 do
-    for j = 1, i - 4, 4 do
+    for j = first, i - 4, 4 do
       if self.selections[i] == self.selections[j] and
         self.selections[i+1] == self.selections[j+1] then
           common.splice(self.selections, i, 4)
@@ -729,6 +770,7 @@ local function pop_undo(self, source, destination)
   local group = source[start]
   destination.force_group = true
   self.replaying = true
+  self.multicursor_edit = prepare_multicursor_edit(self)
   local ok, err = pcall(function()
     for i = source.idx - 1, start + 1, -1 do
       local cmd = source[i]
@@ -742,6 +784,7 @@ local function pop_undo(self, source, destination)
       source.idx = i
     end
   end)
+  self.multicursor_edit = nil
   self.replaying, self.replay_change_id = nil, nil
   if not ok then error(err, 0) end
   source[start], source.idx = nil, start
@@ -791,28 +834,32 @@ function Doc:raw_insert(line, col, text, undo_stack, time)
   local graphemes = self.cache.graphemes
   local spans = graphemes and graphemes[line]
   if spans and spans.text ~= self:get_utf8_line(line) then spans = nil end
-  -- split text into lines and merge with line at insertion point
-  local lines = split_lines(text)
-  local len = #lines[#lines]
+  -- Most insertions only replace a single line in the line array.
+  local lines = text:find("\n", 1, true) and split_lines(text)
+  local added = lines and #lines - 1 or 0
+  local len = lines and #lines[#lines] or #text
   push_undo(self, undo_stack, time, "remove",
-    line, col, line + #lines - 1, #lines == 1 and col + len or len + 1)
+    line, col, line + added, added == 0 and col + len or len + 1)
   local before = self.lines[line]:sub(1, col - 1)
   local after = self.lines[line]:sub(col)
-  for i = 1, #lines - 1 do
-    lines[i] = lines[i] .. "\n"
+  if lines then
+    for i = 1, added do
+      lines[i] = lines[i] .. "\n"
+    end
+    lines[1] = before .. lines[1]
+    lines[#lines] = lines[#lines] .. after
+    common.splice(self.lines, line, 1, lines)
+  else
+    self.lines[line] = before .. text .. after
   end
-  lines[1] = before .. lines[1]
-  lines[#lines] = lines[#lines] .. after
 
-  -- splice lines into line array
-  common.splice(self.lines, line, 1, lines)
+  update_clean_lines(self, line, added == 0 and line or #self.lines)
 
-  update_clean_lines(self, line, ((line + #lines - 1) == line) and line or #self.lines)
-
-  local same_line = #lines == 1 and not self.binary
+  local same_line = added == 0 and not self.binary
   if same_line then
     local s = self.selections
-    for i = 1, #s, 2 do
+    local first, last = selection_range(self, line)
+    for i = first, last, 2 do
       if s[i] == line and s[i + 1] > col then
         s[i + 1] = s[i + 1] + len
       end
@@ -821,7 +868,7 @@ function Doc:raw_insert(line, col, text, undo_stack, time)
     -- keep cursors where they should be
     for idx, cline1, ccol1, cline2, ccol2 in self:get_selections(true, true) do
       if cline1 < line then break end
-      local line_addition = (line < cline1 or col < ccol1) and #lines - 1 or 0
+      local line_addition = (line < cline1 or col < ccol1) and added or 0
       local column_addition = line == cline1 and ccol1 > col and len or 0
       self:set_selections(idx, cline1 + line_addition, ccol1 + column_addition, cline2 + line_addition, ccol2 + column_addition)
     end
@@ -829,10 +876,10 @@ function Doc:raw_insert(line, col, text, undo_stack, time)
 
   -- update highlighter and assure selection is in bounds
   if graphemes and not same_line then
-    graphemes = shift_grapheme_lines(graphemes, line, line, #lines - 1)
+    graphemes = shift_grapheme_lines(graphemes, line, line, added)
   end
-  self.highlighter:insert_notify(line, #lines - 1)
-  self:clear_cache(line, #lines - 1)
+  self.highlighter:insert_notify(line, added)
+  self:clear_cache(line, added)
   if graphemes then
     if same_line then
       graphemes[line] = spans and update_grapheme_spans(spans, self.lines[line], col, col, col + len)
@@ -858,8 +905,11 @@ function Doc:raw_remove(line1, col1, line2, col2, undo_stack, time)
   local line_removal = line2 - line1
   local col_removal = col2 - col1
 
-  -- splice line into line array
-  common.splice(self.lines, line1, line_removal + 1, { before .. after })
+  if line_removal == 0 then
+    self.lines[line1] = before .. after
+  else
+    common.splice(self.lines, line1, line_removal + 1, { before .. after })
+  end
 
   update_clean_lines(self, line1, line2 == line1 and line2 or #self.lines)
 
@@ -867,7 +917,8 @@ function Doc:raw_remove(line1, col1, line2, col2, undo_stack, time)
   local same_line = line1 == line2 and not self.binary
   if same_line then
     local s, heads_at_start = self.selections, 0
-    for i = 1, #s, 2 do
+    local first, last = selection_range(self, line1)
+    for i = first, last, 2 do
       if s[i] == line1 and s[i + 1] > col1 then
         s[i + 1] = math.max(col1, s[i + 1] - col_removal)
       end
@@ -959,6 +1010,7 @@ end
 
 
 function Doc:text_input(text, idx)
+  if not idx then self.multicursor_edit = prepare_multicursor_edit(self) end
   for sidx, line1, col1, line2, col2 in self:get_selections(true, idx or true) do
     if line1 ~= line2 or col1 ~= col2 then
       self:delete_to_cursor(sidx)
@@ -1211,7 +1263,9 @@ for _, name in ipairs {
     self.edit_depth = self.edit_depth + 1
     local result = table.pack(pcall(edit, self, ...))
     self.edit_depth = self.edit_depth - 1
-    if self.edit_depth == 0 then self.edit_start = nil end
+    if self.edit_depth == 0 then
+      self.edit_start, self.multicursor_edit = nil, nil
+    end
     if not result[1] then error(result[2], 0) end
     return table.unpack(result, 2, result.n)
   end

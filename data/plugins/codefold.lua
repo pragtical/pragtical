@@ -1572,9 +1572,20 @@ function Doc:load(...)
   return result
 end
 
+-- A multicursor edit calls the raw hooks for every cursor. Find the
+-- document's split and floating views once for this synchronous edit.
+local function get_edit_views(doc)
+  local edit = doc.multicursor_edit
+  if not edit then return core.get_views_referencing_doc(doc) end
+  if not edit.codefold_views then
+    edit.codefold_views = core.get_views_referencing_doc(doc)
+  end
+  return edit.codefold_views
+end
+
 local doc_raw_insert = Doc.raw_insert
 function Doc:raw_insert(line, col, text, undo_stack, time)
-  local views = core.get_views_referencing_doc(self)
+  local views = get_edit_views(self)
   local line_count = #self.lines
   for _, view in ipairs(views) do
     if codefold_enabled_for_view(view) and view.cf_regions then
@@ -1597,7 +1608,7 @@ end
 
 local doc_raw_remove = Doc.raw_remove
 function Doc:raw_remove(line1, col1, line2, col2, undo_stack, time)
-  local views = core.get_views_referencing_doc(self)
+  local views = get_edit_views(self)
   local line_count = #self.lines
   for _, view in ipairs(views) do
     if codefold_enabled_for_view(view) and view.cf_regions then
