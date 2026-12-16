@@ -1185,6 +1185,45 @@ function DocView:draw_line_highlight(x, y)
 end
 
 
+---Limit text drawing to selections that can touch the visible rows.
+---Scrollbar markers always use the full set of document selections.
+---@param first_row integer
+---@param last_row integer
+---@return function? iterator Nil to use the document's selection iterator.
+function DocView:visible_selection_iterator(first_row, last_row)
+  local doc = self.doc
+  local s = doc.selections
+  if #s <= 4 then return end
+  local top = first_row == 1 and 1 or self:visual_position_from_row(first_row)
+  -- Folded carets can map back to the last visible row.
+  local bottom = #doc.lines
+  if last_row < self:visual_line_count() then
+    local line, col = self:visual_position_from_row(last_row + 1)
+    bottom = col == 1 and line - 1 or line
+  end
+  local first, last = 1, #s / 4
+  -- Check both ends to keep backwards selections spanning the viewport.
+  while first <= last and s[first * 4 - 3] < top and s[first * 4 - 1] < top do
+    first = first + 1
+  end
+  while last >= first and s[last * 4 - 3] > bottom and s[last * 4 - 1] > bottom do
+    last = last - 1
+  end
+  return function(sort, index)
+    local i = index and index + 1 or first
+    if i <= last then return i, doc:get_selection_idx(i, sort) end
+  end
+end
+
+
+---Iterate selections for the current draw, preserving their document indices.
+---@param sort? boolean Return each selection's endpoints in document order.
+function DocView:get_draw_selections(sort)
+  if self.draw_selection_iter then return self.draw_selection_iter, sort end
+  return self.doc:get_selections(sort)
+end
+
+
 ---Draw the text content of a line with syntax highlighting.
 ---@param line integer Line number
 ---@param x number Screen x coordinate
@@ -1196,7 +1235,7 @@ function DocView:draw_line_text(line, x, y)
   local _, indent_size = self.doc:get_indent_info()
 
   local search_selections = {}
-  for _, line1, col1, line2, col2 in self.doc:get_selections(true) do
+  for _, line1, col1, line2, col2 in self:get_draw_selections(true) do
     if line == line1 and line <= line2 then
       if self.doc:is_search_selection(line1, col1, line2, col2) then
         table.insert(search_selections, {start = col1, stop = col2})
@@ -1311,7 +1350,7 @@ function DocView:draw_line_body(line, x, y)
   local draw_highlight = false
   local hcl = config.highlight_current_line
   if hcl ~= false then
-    for lidx, line1, col1, line2, col2 in self.doc:get_selections(false) do
+    for lidx, line1, col1, line2, col2 in self:get_draw_selections(false) do
       if line1 == line then
         if hcl == "no_selection" then
           if (line1 ~= line2) or (col1 ~= col2) then
@@ -1330,7 +1369,7 @@ function DocView:draw_line_body(line, x, y)
 
   -- draw selection if it overlaps this line
   local lh = self:get_line_height()
-  for lidx, line1, col1, line2, col2 in self.doc:get_selections(true) do
+  for lidx, line1, col1, line2, col2 in self:get_draw_selections(true) do
     if line >= line1 and line <= line2 then
       local text = self.doc.lines[line]
       if line1 ~= line then col1 = 1 end
@@ -1362,7 +1401,7 @@ function DocView:draw_line_gutter(line, x, y, width)
   local lh = self:get_line_height()
   if config.show_line_numbers then
     local color = style.line_number
-    for _, line1, _, line2 in self.doc:get_selections(true) do
+    for _, line1, _, line2 in self:get_draw_selections(true) do
       if line >= line1 and line <= line2 then
         color = style.line_number2
         break
@@ -1411,7 +1450,7 @@ function DocView:draw_overlay()
     local minline, maxline = self:get_visible_line_range()
     -- draw caret if it overlaps this line
     local T = config.blink_period
-    for _, line1, col1, line2, col2 in self.doc:get_selections() do
+    for _, line1, col1, line2, col2 in self:get_draw_selections() do
       local row = self:visual_row_from_position(line1, col1)
       if row >= minline and row <= maxline
       and system.window_has_focus(core.window) then
@@ -1430,6 +1469,80 @@ function DocView:draw_overlay()
 end
 
 
+---Map a line or position to a row in the scrollable content.
+---Views with extra rows, such as diff panes, can include alignment gaps here.
+---@param line integer
+---@param col? integer
+---@return integer? row
+---@return integer count
+function DocView:get_content_row(line, col)
+  if col then return self:visual_row_from_position(line, col), 1 end
+  return self:visual_rows_for_line(line)
+end
+
+
+---Mark a document line or inclusive range of lines on the vertical scrollbar.
+---@param scrollbar core.scrollbar
+---@param line integer
+---@param color renderer.color
+---@param end_line? integer
+function DocView:draw_line_marker(scrollbar, line, color, end_line)
+  if scrollbar.direction ~= "v" then return end
+  if line < 1 or line > #self.doc.lines then return end
+  if end_line and end_line > line then
+    -- Trim hidden endpoints without visiting the interior of the range.
+    end_line = math.min(end_line, #self.doc.lines)
+    while line < end_line and not self:is_line_visible(line) do
+      line = line + 1
+    end
+    while end_line > line and not self:is_line_visible(end_line) do
+      end_line = end_line - 1
+    end
+  end
+  local first, count = self:get_content_row(line)
+  if not first then return end
+  local last = first
+  if end_line and end_line > line then
+    last, count = self:get_content_row(end_line)
+  end
+  local lh = self.marker_line_height or self:get_line_height()
+  scrollbar:draw_marker(
+    style.padding.y + (first - 1) * lh,
+    style.padding.y + (last + count - 1) * lh, color
+  )
+end
+
+
+---Show carets and multi-row selections on the vertical scrollbar.
+---@param scrollbar core.scrollbar
+function DocView:draw_scrollbar_markers(scrollbar)
+  if scrollbar.direction ~= "v" then return end
+  local lh, pad = self.marker_line_height or self:get_line_height(), style.padding.y
+  -- Indexed access avoids unpacking the selection iterator on every caret.
+  for i = 1, #self.doc.selections / 4 do
+    local line, col, line2, col2 = self.doc:get_selection_idx(i)
+    local caret = pad + (self:get_content_row(line, col) - 1) * lh
+    if line ~= line2 or col ~= col2 then
+      local anchor = pad + (self:get_content_row(line2, col2) - 1) * lh
+      if anchor ~= caret then
+        scrollbar:draw_marker(math.min(caret, anchor), math.max(caret, anchor) + lh,
+          style.selection, "selection")
+      end
+    end
+    local center = caret + lh / 2
+    scrollbar:draw_marker(center, center, style.caret, "caret")
+  end
+end
+
+
+function DocView:draw_scrollbar()
+  -- Avoid a native font metric query for every marker.
+  self.marker_line_height = self:get_line_height()
+  DocView.super.draw_scrollbar(self)
+  self.marker_line_height = nil
+end
+
+
 ---Draw the entire document view.
 ---Renders background, gutters, text, selections, carets, and scrollbars.
 function DocView:draw()
@@ -1438,6 +1551,7 @@ function DocView:draw()
   self:get_font():set_tab_size(indent_size)
 
   local minline, maxline = self:get_visible_line_range()
+  self.draw_selection_iter = self:visible_selection_iterator(minline, maxline)
   local lh = self:get_line_height()
 
   local x, y = self:get_content_offset()
@@ -1475,6 +1589,7 @@ function DocView:draw()
     y = y + lh
   end
   self:draw_overlay()
+  self.draw_selection_iter = nil
   core.pop_clip_rect()
 
   self:draw_scrollbar()

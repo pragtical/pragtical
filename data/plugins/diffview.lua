@@ -574,6 +574,22 @@ local function add_layout_side(slots, view, gaps, side_name)
   return max_slot
 end
 
+-- Both panes and the overview share a single ordered list of change runs.
+local marker_colors = { insert = "diff_insert", delete = "diff_delete", modify = "diff_modify" }
+local function add_marker(markers, slot, change_a, change_b)
+  local a = change_a and marker_colors[change_a.tag]
+  local b = change_b and marker_colors[change_b.tag]
+  if not a and not b then return end
+  local last = markers[#markers]
+  if last and last.a == a and last.b == b and last.finish == slot.start then
+    last.finish = slot.start + slot.height
+  else
+    markers[#markers + 1] = {
+      a = a, b = b, both = a or b, start = slot.start, finish = slot.start + slot.height
+    }
+  end
+end
+
 ---Return the cached shared visual-row layout for both comparison panes.
 ---@return table layout
 function DiffView:get_aligned_layout()
@@ -588,6 +604,8 @@ function DiffView:get_aligned_layout()
   if cached
     and cached.a_model == a_model
     and cached.b_model == b_model
+    and cached.a_changes == self.a_changes
+    and cached.b_changes == self.b_changes
     and cached.a_gaps == self.a_gaps
     and cached.b_gaps == self.b_gaps
     and cached.a_line_count == a_line_count
@@ -609,6 +627,8 @@ function DiffView:get_aligned_layout()
   local layout = {
     a_model = a_model,
     b_model = b_model,
+    a_changes = self.a_changes,
+    b_changes = self.b_changes,
     a_gaps = self.a_gaps,
     b_gaps = self.b_gaps,
     a_line_count = a_line_count,
@@ -618,6 +638,7 @@ function DiffView:get_aligned_layout()
     line_height = a_line_height,
     generation = self.diff_layout_generation,
     slots = slots,
+    markers = {},
     a = { starts = {}, heights = {}, row_counts = {}, native_starts = {} },
     b = { starts = {}, heights = {}, row_counts = {}, native_starts = {} },
   }
@@ -633,6 +654,7 @@ function DiffView:get_aligned_layout()
     )
     slot.start = row
     slot.height = height
+    add_marker(layout.markers, slot, self.a_changes[slot.a_line], self.b_changes[slot.b_line])
     if slot.a_line then
       layout.a.starts[slot.a_line] = row
       layout.a.heights[slot.a_line] = height
@@ -770,6 +792,22 @@ local function draw_plain_line_text(self, line, x, y, color)
   return math.max(1, #starts) * lh
 end
 
+local function draw_markers(scrollbar, layout, side)
+  local lh = layout.line_height
+  for _, marker in ipairs(layout.markers) do
+    local color = style[marker[side]]
+    if color then
+      scrollbar:draw_marker(style.padding.y + marker.start * lh,
+        style.padding.y + marker.finish * lh, color)
+    end
+  end
+end
+
+function DiffView:draw_scrollbar_markers(scrollbar)
+  if scrollbar.direction ~= "v" then return end
+  draw_markers(scrollbar, self:get_aligned_layout(), "both")
+end
+
 function DiffView:patch_views()
   if self.views_patched then return end
   self.views_patched = true
@@ -823,17 +861,29 @@ function DiffView:patch_views()
 
   ---@param doc_view core.docview
   ---@param is_a boolean
-  local function wrap_get_line_screen_position(doc_view, is_a)
-    doc_view.get_line_screen_position = function(self, line, col)
-      local x, y = self:get_content_offset()
+  local function wrap_content_rows(doc_view, is_a)
+    doc_view.draw_scrollbar_markers = function(self, scrollbar)
+      if scrollbar.direction == "v" then
+        draw_markers(scrollbar, parent:get_aligned_layout(), is_a and "a" or "b")
+      end
+      DocView.draw_scrollbar_markers(self, scrollbar)
+    end
+
+    doc_view.get_content_row = function(self, line, col)
       local layout = parent:get_aligned_layout()
       local side = get_layout_side(layout, is_a)
-      local row = side.starts[line] or 0
+      local row = side.starts[line]
+      if not row then return nil, 0, layout.line_height end
       if col then
-        local native_row = self:visual_row_from_position(line, col)
-        row = row + native_row - (side.native_starts[line] or native_row)
+        row = row + self:visual_row_from_position(line, col) - side.native_starts[line]
       end
-      y = y + row * layout.line_height + style.padding.y
+      return row + 1, side.heights[line], layout.line_height
+    end
+
+    doc_view.get_line_screen_position = function(self, line, col)
+      local x, y = self:get_content_offset()
+      local row, _, lh = self:get_content_row(line, col)
+      y = y + ((row or 1) - 1) * lh + style.padding.y
       if col then
         return x + self:get_gutter_width() + self:get_col_x_offset(line, col), y
       else
@@ -922,6 +972,7 @@ function DiffView:patch_views()
       self:get_font():set_tab_size(indent_size)
 
       local minline, maxline = self:get_visible_line_range()
+      self.draw_selection_iter = self:visible_selection_iterator(minline, maxline)
 
       local gw, gpad = self:get_gutter_width()
       local drawn_gutters = {}
@@ -950,6 +1001,7 @@ function DiffView:patch_views()
         end
       end
       self:draw_overlay()
+      self.draw_selection_iter = nil
       core.pop_clip_rect()
 
       self:draw_scrollbar()
@@ -1089,7 +1141,7 @@ function DiffView:patch_views()
     {view = self.doc_view_b, is_a = false}
   } do
     wrap_draw_line_text(side.view, side.is_a)
-    wrap_get_line_screen_position(side.view, side.is_a)
+    wrap_content_rows(side.view, side.is_a)
     wrap_resolve_screen_position(side.view, side.is_a)
     wrap_get_visible_line_range(side.view, side.is_a)
     wrap_get_scrollable_size(side.view, side.is_a)
@@ -1100,140 +1152,6 @@ function DiffView:patch_views()
     wrap_prev_change(side.view, side.is_a)
     wrap_next_change(side.view, side.is_a)
   end
-end
-
-local function redraw_thumb(view_scrollbar)
-  local highlight = view_scrollbar.hovering.thumb or view_scrollbar.dragging
-  local color = highlight and style.scrollbar2 or style.scrollbar
-  color = { table.unpack(color) }
-  color[4] = 100
-  local x, y, w, h = view_scrollbar:get_thumb_rect()
-  renderer.draw_rect(x, y, w, h, color)
-end
-
----Get the scrollbar marker rectangle for a visual row range.
----@param track_y number
----@param track_h number
----@param start_row number
----@param end_row number
----@param scrollable_size number
----@param line_height number
----@param content_padding number
----@return number y
----@return number h
-local function get_scrollbar_marker_rect(
-  track_y, track_h, start_row, end_row, scrollable_size, line_height,
-  content_padding
-)
-  local scrollable = math.max(1, scrollable_size)
-  local start_y = content_padding + start_row * line_height
-  local end_y = content_padding + end_row * line_height
-  local ratio_start = common.clamp(start_y / scrollable, 0, 1)
-  local ratio_end = common.clamp(end_y / scrollable, ratio_start, 1)
-  local y = track_y + ratio_start * track_h
-  local h = math.max(2 * SCALE, (ratio_end - ratio_start) * track_h)
-  return y, h
-end
-
----Get the marker lane that matches the scrollbar selector width.
----@param scrollbar core.scrollbar
----@return number x
----@return number y
----@return number w
----@return number h
-local function get_scrollbar_marker_lane(scrollbar)
-  local track_x, track_y, track_w, track_h = scrollbar:get_track_rect()
-  local thumb_x, _, thumb_w = scrollbar:get_thumb_rect()
-  if thumb_w > 0 then
-    track_x, track_w = thumb_x, thumb_w
-  end
-  return track_x, track_y, track_w, track_h
-end
-
-function DiffView:draw_scrollbar()
-  DiffView.super.draw_scrollbar(self)
-
-  local layout = self:get_aligned_layout()
-  local parent_scrollable = self:get_scrollable_size()
-  local parent_lh = layout.line_height
-  local parent_x, parent_y, parent_w, parent_h = get_scrollbar_marker_lane(
-    self.v_scrollbar
-  )
-
-  for _, side in ipairs {
-    {
-      view = self.doc_view_a,
-      changes = self.a_changes,
-      layout_side = layout.a
-    },
-    {
-      view = self.doc_view_b,
-      changes = self.b_changes,
-      layout_side = layout.b
-    },
-  } do
-    local view = side.view
-    local changes = side.changes
-    local layout_side = side.layout_side
-    local scrollbar = view.v_scrollbar
-    local scrollable = view:get_scrollable_size()
-    local lh = view:get_line_height()
-
-    local x, y, w, h = get_scrollbar_marker_lane(scrollbar)
-
-    -- Step 1: group consecutive lines of same change tag
-    local change_lines = {}
-    for line, change in pairs(changes) do
-      change_lines[#change_lines+1] = { line = line, tag = change.tag }
-    end
-    table.sort(change_lines, function(a, b) return a.line < b.line end)
-
-    local i = 1
-    while i <= #change_lines do
-      local tag = change_lines[i].tag
-      local start_line = change_lines[i].line
-      local end_line = start_line
-
-      -- Group consecutive lines with same tag
-      while i + 1 <= #change_lines and
-            change_lines[i+1].tag == tag and
-            change_lines[i+1].line == end_line + 1 do
-        i = i + 1
-        end_line = change_lines[i].line
-      end
-
-      -- Draw block for [start_line, end_line]
-      local color =
-        tag == "insert" and style.diff_insert
-        or tag == "delete" and style.diff_delete
-        or tag == "modify" and style.diff_modify
-
-      if color then
-        local start_row = layout_side.starts[start_line] or 0
-        local end_row = (layout_side.starts[end_line] or start_row)
-          + (layout_side.heights[end_line] or 1)
-        local marker_y, marker_h = get_scrollbar_marker_rect(
-          y, h, start_row, end_row, scrollable, lh, style.padding.y
-        )
-
-        renderer.draw_rect(x, marker_y, w, marker_h, color)
-
-        local parent_marker_y, parent_marker_h = get_scrollbar_marker_rect(
-          parent_y, parent_h, start_row, end_row, parent_scrollable, parent_lh,
-          style.padding.y
-        )
-        renderer.draw_rect(
-          parent_x, parent_marker_y, parent_w, parent_marker_h, color
-        )
-      end
-
-      i = i + 1
-    end
-  end
-
-  redraw_thumb(self.doc_view_a.v_scrollbar)
-  redraw_thumb(self.doc_view_b.v_scrollbar)
-  redraw_thumb(self.v_scrollbar)
 end
 
 function DiffView:update()
