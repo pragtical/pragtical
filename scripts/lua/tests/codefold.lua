@@ -958,21 +958,44 @@ test.describe("codefold - virtual line mapping", function()
     core.redraw = previous_redraw
   end)
 
-  test.test("toggle-fold command toggles the active fold region", function()
-    require "plugins.codefold"
+  local function make_single_region_view()
+    local codefold = require "plugins.codefold"
+    local view = make_docview({ "a\n", "  b\n", "c\n" })
+    view.cf_first_update = nil
+    view.cf_state_loaded = true
+    codefold._test.apply_detected_regions(view, {
+      { indent = 0, start = 1, stop = 2 }
+    })
+    return view
+  end
 
+  test.test("a yielding fold scan keeps the gutter index consistent", function()
+    local codefold = require "plugins.codefold"
+    local view = make_single_region_view()
+    local regions = {}
+    for i = 1, 500 do
+      local line = i * 2
+      view.doc.lines[line], view.doc.lines[line + 1] = "a\n", "  b\n"
+      regions[i] = { indent = 0, start = line, stop = line + 1 }
+    end
+
+    local scan = coroutine.create(codefold._test.apply_detected_regions)
+    while coroutine.status(scan) ~= "dead" do
+      assert(coroutine.resume(scan, view, regions))
+      for idx, region in ipairs(view.cf_regions) do
+        test.equal(view.cf_region_by_start[region.start], idx)
+      end
+    end
+    test.is_nil(view.cf_region_by_start[1])
+    test.equal(view.cf_region_by_start[1000], 500)
+  end)
+
+  test.test("toggle-fold command toggles the active fold region", function()
     local previous_enabled = config.plugins.codefold.enabled
     local previous_active_view = core.active_view
     config.plugins.codefold.enabled = true
 
-    local view = make_docview({ "a\n", "  b\n", "c\n" })
-    view.cf_regions = { { indent = 0, start = 1, stop = 2 } }
-    view.cf_folded_regions = {}
-    view.cf_folded_region_set = {}
-    view.cf_fold_map = { 1, 2, 3 }
-    view.cf_unfold_map = { 1, 2, 3 }
-    view.cf_first_update = nil
-    view.cf_invalidated = nil
+    local view = make_single_region_view()
     view.doc:set_selection(1, 1)
     core.active_view = view
 
@@ -1085,13 +1108,7 @@ test.describe("codefold - virtual line mapping", function()
     config.plugins.codefold.enabled = true
     config.plugins.codefold.always_show_fold_markers = false
 
-    local view = make_docview({ "a\n", "  b\n", "c\n" })
-    view.cf_regions = { { indent = 0, start = 1, stop = 2 } }
-    view.cf_folded_regions = {}
-    view.cf_fold_map = { 1, 2, 3 }
-    view.cf_unfold_map = { 1, 2, 3 }
-    view.cf_first_update = nil
-    view.cf_invalidated = nil
+    local view = make_single_region_view()
 
     local _, y = view:get_line_screen_position(1)
     with_common_draw_text(function(calls)
@@ -1118,6 +1135,7 @@ test.describe("codefold - virtual line mapping", function()
 
       config.plugins.codefold.always_show_fold_markers = false
       view.cf_folded_regions = { 1 }
+      view.cf_folded_region_set = { [1] = true }
       view:draw_line_gutter(1, view.position.x, y, view:get_gutter_width())
       test.equal(calls[#calls].color, style.caret)
       local toggle_font = view.cf_toggle_font
@@ -1145,13 +1163,7 @@ test.describe("codefold - virtual line mapping", function()
     config.plugins.codefold.enabled = true
     config.plugins.codefold.always_show_fold_markers = true
 
-    local view = make_docview({ "a\n", "  b\n", "c\n" })
-    view.cf_regions = { { indent = 0, start = 1, stop = 2 } }
-    view.cf_folded_regions = {}
-    view.cf_fold_map = { 1, 2, 3 }
-    view.cf_unfold_map = { 1, 2, 3 }
-    view.cf_first_update = nil
-    view.cf_invalidated = nil
+    local view = make_single_region_view()
 
     local _, y = view:get_line_screen_position(1)
     local marker_x, marker_w
