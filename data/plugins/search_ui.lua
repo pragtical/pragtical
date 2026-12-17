@@ -149,30 +149,22 @@ local statusline = Line(ui)
 local status = Label(ui, "")
 
 --------------------------------------------------------------------------------
--- Helper class to keep track on amount of matches and display on status label
+-- Count matches and display the current result in the status label
 --------------------------------------------------------------------------------
----@class plugins.search_ui.result
----@field line integer
----@field col integer
-
 ---@class plugins.search_ui.results
 ---@field text string
----@field matches plugins.search_ui.result[]
+---@field match_lines integer[]
+---@field match_cols integer[]
 ---@field doc core.doc?
 ---@field change_id integer
----@field prev_search_id integer
----@field search_id integer
 ---@field complete boolean
----@field scanned_lines integer
 local Results = {
   text = "",
-  matches = {},
+  match_lines = {},
+  match_cols = {},
   doc = nil,
   change_id = 0,
-  prev_search_id = 0,
-  search_id = 0,
-  complete = true,
-  scanned_lines = 0
+  complete = true
 }
 
 local function is_whole_match(line_text, col1, col2)
@@ -186,180 +178,131 @@ local function is_whole_match(line_text, col1, col2)
   return true
 end
 
+-- Keep both the first match and the running total responsive while typing.
+local function search_budget(doc, update)
+  local change_id = doc:get_change_id()
+  local last_update = system.get_time()
+  local deadline = last_update + math.min(core.co_max_time / 2, 0.002)
+  return function(line)
+    -- Amortize clock reads on short lines. Dense long lines also check
+    -- between matches, without a line number.
+    if line and line % 32 ~= 0 and #doc.lines[line] <= 1024 then return true end
+    local now = system.get_time()
+    if now < deadline then return true end
+    if update and now - last_update >= 0.05 then
+      update()
+      last_update = now
+    end
+    coroutine.yield(0)
+    -- Threads run before event dispatch. Let a pending keystroke cancel us.
+    if system.has_pending_events() then coroutine.yield(0) end
+    deadline = system.get_time() + math.min(core.co_max_time / 2, 0.002)
+    return change_id == doc:get_change_id()
+  end
+end
+
 ---@param text string
 ---@param doc core.doc
-function Results:find(text, doc, force)
-  if
-    not force and self.text == text
-    and
-    self.doc == doc and self.change_id == doc:get_change_id()
+function Results:find(text, doc)
+  local plain = not patterncheck:is_toggled() and not regexcheck:is_toggled()
+  local no_case = not sensitive:is_toggled()
+  local whole = wholeword:is_toggled()
+  if plain and no_case then text = text:ulower() end
+  if self.text == text and self.doc == doc
+    and self.change_id == doc:get_change_id()
   then
     self:set_status()
     return
   end
 
-  -- disable previous search thread
-  if self.prev_search_id > 0 and core.threads[self.prev_search_id] then
-    core.threads[self.prev_search_id] = {
-      cr = coroutine.create(function() end), wake = 0
-    }
+  local pattern
+  if regexcheck:is_toggled() then
+    pattern = regex.compile(text, no_case and "i" or "")
+    if not pattern then return self:clear() end
   end
 
   self.text = text
   self.doc = doc
   self.change_id = doc:get_change_id()
-  self.search_id = self.search_id + 1
   self.complete = false
-  self.scanned_lines = 0
-  self.matches = {}
-  local search_id = self.search_id
+  -- Keep ordered positions without allocating a table for every hit.
+  local lines, cols = {}, {}
+  self.match_lines, self.match_cols = lines, cols
   self:set_status()
-  ui:schedule_update()
 
-  local search_func
-  local whole = wholeword:is_toggled()
-
-  -- regex search
-  if regexcheck:is_toggled() then
-    local pattern = regex.compile(
-      findtext:get_text(),
-      not sensitive:is_toggled() and "i" or ""
-    )
-    if not pattern then
-      self.complete = true
-      self:set_status()
-      ui:schedule_update()
-      return
-    end
-    search_func = function(line_text)
-      ---@cast line_text string
-      local results = nil
-      local offsets = {}
-      local index = 1
-      repeat
-        offsets = { pattern:find_offsets(line_text, index) }
-        if offsets[1] then
-          if not results then results = {} end
-          for i = 1, #offsets, 2 do
-            local matches = true
-            if whole and not is_whole_match(line_text, offsets[i], offsets[i + 1] - 1) then
-              matches = false
-            end
-            if matches then
-              table.insert(results, offsets[i])
-            end
-            index = offsets[i + 1]
+  -- A new query replaces the previous scan under the same thread key.
+  core.add_thread(function()
+    if self.change_id ~= doc:get_change_id() then return self:clear() end
+    local count = 0
+    local check_budget = search_budget(doc, function() self:set_status() end)
+    for i = 1, #doc.lines do
+      local line = doc.lines[i]
+      if #line > 1 then
+        if plain and no_case then line = line:ulower() end
+        local start = 1
+        while start < #line do
+          local first, last
+          if pattern then
+            -- Count the same full match as search.find, excluding captures.
+            first, last = pattern:find(line, start)
+          else
+            first, last = line:find(text, start, plain)
           end
-        end
-      until not offsets[1] or index >= #line_text
-      return results
-    end
-  -- plain or pattern search
-  else
-    local no_case = not sensitive:is_toggled()
-    local is_plain = not patterncheck:is_toggled()
-    if is_plain and no_case then
-      text = text:ulower()
-    end
-    search_func = function(line_text)
-      ---@cast line_text string
-      if is_plain and no_case then
-        line_text = line_text:ulower()
-      end
-      local line_len = #line_text
-      local results = {}
-      local col1, col2 = 0, 0
-      repeat
-        col1, col2 = line_text:find(text, col2+1, is_plain)
-        if col1 and col2 and col2 > 0 then
-          local matches = true
-          if whole and not is_whole_match(line_text, col1, col2) then
-            matches = false
+          if not first or last < first then break end
+          if not whole or is_whole_match(line, first, last) then
+            count = count + 1
+            lines[count], cols[count] = i, first
           end
-          if matches then table.insert(results, col1) end
-        end
-      until not col1 or not col2 or col2 >= line_len or col1 > col2 or (col2 == 0)
-      return #results > 0 and results or nil
-    end
-  end
-
-  self.prev_search_id = core.add_thread(function()
-    local matches = {}
-    local lines_count = #doc.lines
-    for i=1, lines_count do
-      if search_id ~= self.search_id then return end
-      local line_text = doc.lines[i]
-      if #line_text > 1 then -- skip empty lines
-        local offsets = search_func(line_text)
-        if offsets then
-          for _, col in ipairs(offsets) do
-            matches[#matches + 1] = {line = i, col = col}
-          end
+          start = last + 1
+          if #line > 1024 and not check_budget() then return self:clear() end
         end
       end
-      if i % 100 == 0 then
-        if i % 500 == 0 then
-          self.matches = matches
-          self.scanned_lines = i
-          self:set_status()
-          ui:schedule_update()
-        end
-        coroutine.yield()
-      end
+      if not check_budget(i) then return self:clear() end
     end
-    if search_id ~= self.search_id then return end
-    self.matches = matches
-    self.scanned_lines = lines_count
     self.complete = true
     self:set_status()
-    ui:schedule_update()
-  end)
-end
-
-function Results:update()
-  if #self.matches > 0 then
-    self:find(self.text, self.doc, true)
-  end
+  end, self)
 end
 
 ---@return integer
 function Results:current()
   if not self.doc then return 0 end
-  local line1, col1, line2, col2 = self.doc:get_selection()
-  if line1 == line2 and col1 == col2 then return 0 end
-  local line = math.min(line1, line2)
-  local col = math.min(col1, col2)
-  if self.matches and #self.matches > 0 then
-    for i, result in ipairs(self.matches) do
-      if result.line == line and result.col == col then
-        return i
-      end
+  local line, col, line2, col2 = self.doc:get_selection(true)
+  if line == line2 and col == col2 then return 0 end
+  local lo, hi = 1, #self.match_lines
+  while lo <= hi do
+    local mid = math.floor((lo + hi) / 2)
+    local l, c = self.match_lines[mid], self.match_cols[mid]
+    if l == line and c == col then return mid end
+    if l < line or (l == line and c < col) then
+      lo = mid + 1
+    else
+      hi = mid - 1
     end
   end
   return 0
 end
 
 function Results:clear()
-  self.search_id = self.search_id + 1
+  core.threads[findtext] = nil
+  core.threads[self] = nil
   self.text = ""
-  self.matches = {}
+  self.match_lines, self.match_cols = {}, {}
   self.doc = nil
   self.complete = true
-  self.scanned_lines = 0
   status:set_label("")
+  ui:schedule_update()
 end
 
 function Results:set_status()
-  local current = self:current()
-  local total = self.matches and #self.matches or 0
+  local total = #self.match_lines
   if total > 0 then
     local suffix = self.complete and "" or "..."
-    status:set_label(
-      "Result: " .. tostring(current .. " of " .. tostring(total) .. suffix)
-    )
+    status:set_label("Result: " .. self:current() .. " of " .. total .. suffix)
   elseif not status.label:match("Total") then
     status:set_label(self.complete and "" or "Searching...")
   end
+  ui:schedule_update()
 end
 
 --------------------------------------------------------------------------------
@@ -382,10 +325,10 @@ local function view_is_open(target_view)
 end
 
 local find_enabled = true
-local function find(reverse, not_scroll, unselect_first, no_wrap)
-  if
-    not view_is_open(doc_view) or findtext:get_text() == "" or not find_enabled
-  then
+local function find(reverse, not_scroll, live, no_wrap)
+  core.threads[findtext] = nil
+  local text = findtext:get_text()
+  if not view_is_open(doc_view) or text == "" or not find_enabled then
     Results:clear()
     return
   end
@@ -395,19 +338,15 @@ local function find(reverse, not_scroll, unselect_first, no_wrap)
   end
 
   local doc = doc_view.doc
-  local cline1, ccol1, _, ccol2 = doc:get_selection()
-  if unselect_first then
-    cline1, ccol1, _, ccol2 = doc:get_selection(true)
-    ccol2 = ccol1
-    doc:set_selection(cline1, ccol1)
-  end
-  local line, col = cline1, ccol1
-  if (reverse and ccol2 < ccol1) or (not reverse and col < ccol2) then
-    col = ccol2
+  local line, col, _, other_col = doc:get_selection(live)
+  if live then
+    doc:set_selection(line, col)
+  elseif (reverse and other_col < col) or (not reverse and col < other_col) then
+    col = other_col
   end
 
   local opt = {
-    wrap = not no_wrap and true or false,
+    wrap = not no_wrap and (reverse or line > 1 or col > 1),
     no_case = not sensitive:is_toggled(),
     whole_word = wholeword:is_toggled(),
     pattern = patterncheck:is_toggled(),
@@ -415,43 +354,59 @@ local function find(reverse, not_scroll, unselect_first, no_wrap)
     reverse = reverse
   }
 
-  if opt.regex and not regex.compile(findtext:get_text()) then
+  if opt.regex and not regex.compile(text) then
+    Results:clear()
     return
   end
 
-  status:set_label("")
-
-  core.try(function()
-    local line1, col1, line2, col2 = search.find(
-      doc, line, col, findtext:get_text(), opt
-    )
-
-    local current_text = doc:get_text(
-      table.unpack({ doc:get_selection() })
-    )
-
-    if opt.no_case and not opt.regex and not opt.pattern then
-      current_text = current_text:ulower()
+  local function perform()
+    local line1, col1, line2, col2 = search.find(doc, line, col, text, opt)
+    if not line1 then
+      if not no_wrap then Results:clear() end
+      return
     end
 
-    if line1 then
-      local text = findtext:get_text()
+    local caret_at_end = reverse or live
+    if live then
+      -- The user may have moved the caret while the search was suspended.
+      local l1, c1, l2, c2 = doc:get_selection()
+      if l1 ~= line or l2 ~= line or c1 ~= col or c2 ~= col then
+        Results:clear()
+        return
+      end
+    elseif not reverse then
+      local current_text = doc:get_text(doc:get_selection())
       if opt.no_case and not opt.regex and not opt.pattern then
+        current_text = current_text:ulower()
         text = text:ulower()
       end
-      if reverse or (current_text == text or current_text == "") then
-        doc_view:ensure_line_visible(line1)
-        doc:set_selection(line1, col2, line2, col1)
-      else
-        doc_view:ensure_line_visible(line1)
-        doc:set_selection(line1, col1, line2, col2)
-      end
-      if not not_scroll then
-        doc_view:scroll_to_make_visible(line1, col1, true)
-      end
-      Results:find(text, doc)
+      caret_at_end = current_text == text or current_text == ""
     end
-  end)
+    doc_view:ensure_line_visible(line1)
+    if caret_at_end then
+      doc:set_selection(line1, col2, line2, col1)
+    else
+      doc:set_selection(line1, col1, line2, col2)
+    end
+    if not not_scroll then
+      doc_view:scroll_to_make_visible(line1, col1, true)
+    end
+    if not no_wrap then Results:find(text, doc) end
+  end
+
+  if live then
+    Results:clear()
+    status:set_label("Searching...")
+    local change_id = doc:get_change_id()
+    core.add_thread(function()
+      if change_id ~= doc:get_change_id() then return Results:clear() end
+      opt.on_progress = search_budget(doc)
+      if not core.try(perform) then Results:clear() end
+    end, findtext)
+  else
+    status:set_label("")
+    core.try(perform)
+  end
 end
 
 local function find_replace()
@@ -627,20 +582,23 @@ local function show_find(av, toggle)
           find_enabled = false
           findtext:set_text(original_text)
           find_enabled = true
-        elseif current_text ~= "" and doc_text == "" then
-          find(false)
         end
         if findtext:get_text() ~= "" then
           if not is_pattern then
             findtext.textview.doc:set_selection(1, math.huge, 1, 1)
           end
-          Results:find(findtext:get_text(), doc_view.doc)
+          if doc_text == "" then
+            find(false, false, true)
+          else
+            Results:find(findtext:get_text(), doc_view.doc)
+          end
         else
           Results:clear()
         end
       end
     end
   else
+    Results:clear()
     ui:swap_active_child()
     if view_is_open(doc_view) then
       core.set_active_view(doc_view)
@@ -854,6 +812,7 @@ function core.set_active_view(...)
     and
     view.doc.filename
   then
+    core.threads[findtext] = nil
     doc_view = view
     ui.prev_view = doc_view
     local search_text = findtext:get_text()
@@ -890,6 +849,7 @@ command.add(
 
 command.add(function() return ui:is_visible() and not core.active_view:is(CommandView) end, {
   ["search-replace:hide"] = function()
+    Results:clear()
     ui:swap_active_child()
     if config.plugins.search_ui.position == "right" then
       ui:hide_animated(false, true)

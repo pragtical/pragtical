@@ -117,7 +117,7 @@ test.describe("search_ui saving", function()
   end)
 end)
 
-test.describe("search_ui mouse selection", function()
+test.describe("search_ui interaction", function()
   test.before_each(function(context)
     context.active_view = core.active_view
     context.last_active_view = core.last_active_view
@@ -151,6 +151,27 @@ test.describe("search_ui mouse selection", function()
     core.active_view = context.active_view
     core.last_active_view = context.last_active_view
     core.next_active_view = context.next_active_view
+  end)
+
+  test.test("counts only the latest query and tracks navigation", function(context)
+    context.doc:insert(1, 1, "sql SQLite SQLITE\nother\nsqlite")
+    context.doc:set_selection(1, 1)
+    inputs[1]:set_text("sql")
+    inputs[1]:set_text("SQLITE")
+    local status
+    for _, child in ipairs(ui.childs) do
+      if child.label == "Searching..." then status = child end
+    end
+    test.not_nil(status)
+    local deadline = system.get_time() + 2
+    while status.label:match("%.%.%.$") and system.get_time() < deadline do
+      coroutine.yield(0.001)
+    end
+    test.equal(status.label, "Result: 1 of 3")
+    test.ok(command.perform("search-replace:next"))
+    test.equal(status.label, "Result: 2 of 3")
+    test.ok(command.perform("search-replace:next"))
+    test.equal(status.label, "Result: 3 of 3")
   end)
 
   for _, position in ipairs { "top", "bottom", "right" } do

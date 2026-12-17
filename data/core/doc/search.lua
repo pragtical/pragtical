@@ -16,6 +16,8 @@ local search = {}
 ---@field regex? boolean
 ---Execute the search backward instead of forward.
 ---@field reverse? boolean
+---Called periodically during long searches. Return false to cancel.
+---@field on_progress? fun(line: integer): boolean?
 
 ---@type core.doc.searchoptions
 local default_opt = {}
@@ -95,6 +97,9 @@ function search.find(doc, line, col, text, opt)
     start, finish, step = line, 1, -1
   end
   for line = start, finish, step do
+    if opt.on_progress and opt.on_progress(line) == false then
+      return
+    end
     local line_text = doc.lines[line]
     local line_len = #line_text
     if opt.no_case and not opt.regex and not opt.pattern then
