@@ -232,6 +232,10 @@ static int find_in_range (range_table *t, size_t size, utfint ch) {
 }
 
 static int convert_char (conv_table *t, size_t size, utfint ch) {
+  /* Each case conversion table starts with its only ASCII range, A-Z or a-z. */
+  if (ch < 0x80)
+    return ch >= t[0].first && ch <= t[0].last ? ch + t[0].offset : ch;
+
   size_t begin, end;
 
   begin = 0;
@@ -707,6 +711,10 @@ static const char *utf8_safe_decode (lua_State *L, const char *p, utfint *pval) 
 }
 
 static void add_utf8char (luaL_Buffer *b, utfint ch) {
+  if (ch < 0x80) {
+    luaL_addchar(b, (char)ch);
+    return;
+  }
   char buff[UTF8_BUFFSZ];
   size_t n = utf8_encode(buff, ch);
   luaL_addlstring(b, buff+UTF8_BUFFSZ-n, n);
