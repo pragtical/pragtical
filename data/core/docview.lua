@@ -677,6 +677,44 @@ function DocView:get_visible_line_range()
 end
 
 
+-- On very long lines the highlighter can replace hundreds of thousands of
+-- tokens with one unfinished tail. Keep width samples independent of those
+-- boundaries only when measuring the text as a single run is safe.
+local function can_sample_widths(font, tokens)
+  if not font.has_ligatures or font:has_ligatures() then return false end
+  for i = 1, #tokens, 2 do
+    local alternate = style.syntax_fonts[tokens[i]]
+    if alternate and alternate ~= font then return false end
+    -- Joining adjacent tokens must not join separate shaping runs.
+    if i > 1 and (tokens[i + 1]:byte() or 0) >= 128 then return false end
+  end
+  return true
+end
+
+local function sampled_offset(blocks, col)
+  local text, font = blocks.text, blocks.font
+  local cols, x = blocks.cols, blocks.x
+  local last = #cols
+  while cols[last] + 512 <= col do
+    -- Split between ASCII characters, away from combining sequences and
+    -- runs that need contextual shaping even with ligatures disabled.
+    local boundary = text:find("[%z\1-\127][%z\1-\127]", cols[last] + 511)
+    if not boundary or boundary >= col then break end
+    local start, offset = cols[last], x[last]
+    last = last + 1
+    cols[last] = boundary + 1
+    x[last] = offset + font:get_width(text:sub(start, boundary), { tab_offset = offset })
+  end
+  local low = 1
+  while low < last do
+    local mid = math.ceil((low + last) / 2)
+    if cols[mid] > col then last = mid - 1 else low = mid end
+  end
+  local offset = x[low]
+  if col == cols[low] then return offset end
+  return offset + font:get_width(text:sub(cols[low], col - 1), { tab_offset = offset })
+end
+
 ---Get the horizontal pixel offset for a column position.
 ---Accounts for tabs, syntax highlighting fonts, and caches long lines.
 ---@param line integer Line number
@@ -686,13 +724,42 @@ function DocView:get_col_x_offset(line, col)
   local column = 1
   local xoffset = 0
   local cache = self.doc.cache.col_x
-  local line_len = #self.doc:get_utf8_line(line)
+  local line_text = self.doc:get_utf8_line(line)
+  local line_len = #line_text
   if col <= line_len then col = self.doc:get_grapheme_bounds(line, col) end
+  local default_font = self:get_font()
+  local _, indent_size = self.doc:get_indent_info()
   if line_len > CACHE_LINE_LEN then
-    if cache[line] and cache[line][col] then
-      return cache[line][col]
-    elseif not cache[line] then
-      cache[line] = {}
+    col = math.min(col, line_len + 1)
+    -- A cold get_line can invalidate col_x in Highlighter:update_notify.
+    local highlighted = self.doc.highlighter:get_line(line)
+    local entry = cache[line]
+    if line_len >= 4096 and not self.doc.binary then
+      if not entry or entry.highlighted ~= highlighted or entry.font ~= default_font then
+        entry = { highlighted = highlighted, font = default_font,
+          uniform = can_sample_widths(default_font, highlighted.tokens),
+          blocks = entry and entry.blocks }
+      end
+      if entry.uniform then
+        cache[line] = entry
+        default_font:set_tab_size(indent_size)
+        local blocks = entry.blocks
+        if not blocks or blocks.text ~= line_text or blocks.font ~= default_font
+          or blocks.size ~= default_font:get_size() or blocks.tab ~= indent_size then
+          blocks = { text = line_text, font = default_font, size = default_font:get_size(),
+            tab = indent_size, cols = { 1 }, x = { 0 } }
+          entry.blocks = blocks
+        elseif entry.last_col == col then
+          return entry.last_x
+        end
+        entry.last_col, entry.last_x = col, sampled_offset(blocks, col)
+        return entry.last_x
+      end
+    end
+    if not entry or entry ~= cache[line] then
+      cache[line] = entry or {}
+    elseif entry[col] then
+      return entry[col]
     elseif col > 1 then
       for i=col-1, 1, -1 do
         if cache[line][i] then
@@ -703,8 +770,6 @@ function DocView:get_col_x_offset(line, col)
       end
     end
   end
-  local default_font = self:get_font()
-  local _, indent_size = self.doc:get_indent_info()
   default_font:set_tab_size(indent_size)
   local scol = column > 1 and column or nil
   for _, type, text in self.doc.highlighter:each_token(line, scol) do

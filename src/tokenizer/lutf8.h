@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include "lutf8_match.h"
 
 #ifndef utfint
   #define utfint utfint
@@ -72,17 +73,6 @@ typedef struct {
   utf8_pattern_result_t val;
 } utf8_pattern_result_result_t;
 
-typedef bool (*utf8_pattern_offset_writer_t)(void* ctx, int64_t offset);
-
-/* Compiled subset of anchored Lua patterns. Pass ASCII subjects only.
- * Free the compiled pattern with free(). NULL requests the full matcher. */
-typedef struct utf8_ascii_atom utf8_ascii_atom;
-utf8_ascii_atom *Lutf8_compile_ascii(const char *pattern, size_t len);
-bool Lutf8_match_ascii(
-  const utf8_ascii_atom *pattern, const char *text, size_t len, size_t offset,
-  utf8_pattern_offset_writer_t writer, void *ctx
-);
-
 // String buffer functions
 string_buffer_t string_buffer_init();
 void string_buffer_uninit(string_buffer_t* self);
@@ -145,14 +135,6 @@ bool Lutf8_find_noalloc_from_byte(
   utf8_pattern_offset_writer_t writer, void* writer_ctx,
   const char** errmsg
 );
-/* Tokenizer interface: byte offsets in and out, preserving the full subject. */
-bool Lutf8_find_byte_offsets(
-  const char* s, size_t len,
-  const char* pattern, size_t pattern_len, size_t byte_offset,
-  utf8_pattern_offset_writer_t writer, void* writer_ctx,
-  const char** errmsg
-);
-bool Lutf8_isvalid(const char* s, size_t len);
 utf8_pattern_result_result_t Lutf8_match(
   const char* s, size_t len,
   const char* pattern, size_t pattern_len,

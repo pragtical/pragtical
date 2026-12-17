@@ -25,6 +25,7 @@
  */
 
 #include "lutf8.h"
+#include "lutf8_jit.h"
 #include "grapheme.h"
 #include "unidata.h"
 
@@ -717,10 +718,6 @@ int Lutf8_ncasecmp(const char* s1, size_t len1, const char* s2, size_t len2) {
 
 // /* utf8 pattern matching implement */
 
-#ifndef   LUA_MAXCAPTURES
-# define  LUA_MAXCAPTURES  32
-#endif /* LUA_MAXCAPTURES */
-
 #define CAP_UNFINISHED (-1)
 #define CAP_POSITION   (-2)
 
@@ -796,6 +793,28 @@ static const char *classend(MatchState *ms, const char *p) {
 
 static int match_class (utfint c, utfint cl) {
   int res;
+  /* Avoid three Unicode table searches per ASCII class test. */
+  if (c < 128 && cl < 128) {
+    bool upper = cl >= 'A' && cl <= 'Z';
+    bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    bool digit = c >= '0' && c <= '9';
+    switch (upper ? cl + ('a' - 'A') : cl) {
+      case 'a': res = alpha; break;
+      case 'c': res = c < 32 || c == 127; break;
+      case 'd': res = digit; break;
+      case 'g': res = c > 32 && c < 127; break;
+      case 'l': res = c >= 'a' && c <= 'z'; break;
+      case 'p': res = c > 32 && c < 127 && !alpha && !digit; break;
+      case 's': res = c == ' ' || (c >= '\t' && c <= '\r'); break;
+      case 't': res = 0; break;  /* combining characters */
+      case 'u': res = c >= 'A' && c <= 'Z'; break;
+      case 'w': res = alpha || digit; break;
+      case 'x': res = digit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); break;
+      case 'z': res = c == 0; break;
+      default: return cl == c;
+    }
+    return upper ? !res : res;
+  }
   switch (utf8_tolower(cl)) {
 #define X(cls, name) case cls: res = utf8_is##name(c); break;
     utf8_categories(X)
@@ -933,35 +952,92 @@ static int pattern_singlematch(
   return pattern_match_char(ms, ch, p, ep);
 }
 
-/* Use the same class parser and Unicode categories as pattern_match, but
- * resolve membership once when the tokenizer imports the syntax. */
-struct utf8_ascii_atom {
-  unsigned char bits[16];
-  char op;  /* 1, ?, *, +, ( for a position capture, f for a frontier */
-  bool backtrack;
+bool Lutf8_is_ascii(const char *s, size_t len) {
+  while (len >= sizeof(uint64_t)) {
+    uint64_t bytes;
+    memcpy(&bytes, s, sizeof(bytes));
+    if (bytes & UINT64_C(0x8080808080808080)) return false;
+    s += sizeof(bytes);
+    len -= sizeof(bytes);
+  }
+  for (size_t i = 0; i < len; i++)
+    if ((unsigned char)s[i] >= 128) return false;
+  return true;
+}
+
+struct utf8_pattern {
+  utf8_jit_fn code, unicode;
+  bool tried_ascii, tried_unicode, simple;
+  const utf8_atom *first;
+  int first_literal;
+  size_t count, captures;
+  utf8_atom atoms[];
 };
 
-utf8_ascii_atom *Lutf8_compile_ascii(const char *pattern, size_t len) {
-  utf8_ascii_atom atoms[MAXCCALLS];
-  size_t count = 0, captures = 0;
+/* Parse once for the portable and JIT matchers. Character classes use the same
+ * Unicode predicates as the interpreter, with precomputed ASCII membership. */
+utf8_pattern *Lutf8_compile_pattern(const char *pattern, size_t len) {
+  utf8_atom atoms[MAXCCALLS];
+  size_t count = 0, captures = 0, depth = 0;
+  unsigned char open[LUA_MAXCAPTURES];
+  bool closed[LUA_MAXCAPTURES] = { false };
+  bool simple = true;
   MatchState ms = { .p_end = pattern + len };
-  for (size_t i = 0; i < len; i++) {
-    if ((unsigned char) pattern[i] >= 128) return NULL;
-  }
+  if (!Lutf8_isvalid(pattern, len)) return NULL;
 
   for (const char *p = pattern; p < ms.p_end;) {
     if (count + 1 >= MAXCCALLS) return NULL;
-    utf8_ascii_atom *atom = &atoms[count++];
+    utf8_atom *atom = &atoms[count++];
     memset(atom, 0, sizeof(*atom));
     if ((*p == '(' || *p == '%') && p + 1 == ms.p_end) return NULL;
     if (*p == '(') {
-      if (p[1] != ')' || ++captures > LUA_MAXCAPTURES) return NULL;
-      atom->op = '(';
+      if (captures >= LUA_MAXCAPTURES) return NULL;
+      atom->capture = (unsigned char)captures++;
+      if (p[1] == ')') {
+        atom->op = '(';
+        closed[atom->capture] = true;
+        p += 2;
+      } else {
+        atom->op = '[';
+        open[depth++] = atom->capture;
+        simple = false;
+        p++;
+      }
+      continue;
+    }
+    if (*p == ')') {
+      if (!depth) return NULL;
+      atom->op = ']';
+      atom->capture = open[--depth];
+      closed[atom->capture] = true;
+      p++;
+      continue;
+    }
+    if (*p == '$' && p + 1 == ms.p_end) {
+      atom->op = '$';
+      simple = false;
+      break;
+    }
+    if (*p == '%' && p[1] >= '0' && p[1] <= '9') {
+      if (p[1] == '0' || !closed[p[1] - '1']) return NULL;
+      atom->op = 'r';
+      atom->capture = p[1] - '1';
+      simple = false;
       p += 2;
       continue;
     }
-    if (*p == ')' || (*p == '$' && p + 1 == ms.p_end)) return NULL;
-    if (*p == '%' && (p[1] == 'b' || (p[1] >= '0' && p[1] <= '9'))) return NULL;
+    if (*p == '%' && p[1] == 'b') {
+      atom->op = 'b';
+      p += 2;
+      atom->start = p;
+      for (int i = 0; i < 2; i++) {
+        if (p == ms.p_end) return NULL;
+        p = utf8_next(p, ms.p_end);
+      }
+      atom->end = p;
+      simple = false;
+      continue;
+    }
     bool frontier = *p == '%' && p[1] == 'f';
     if (frontier) {
       p += 2;
@@ -969,53 +1045,132 @@ utf8_ascii_atom *Lutf8_compile_ascii(const char *pattern, size_t len) {
     }
     const char *end = classend(&ms, p);
     if (!end) return NULL;
+    atom->start = p;
+    atom->end = end;
     if (*p == '[' || *p == '%' || *p == '.') {
       for (int c = 0; c < 128; c++) {
         if (pattern_match_char(&ms, c, p, end))
-          atom->bits[c / 8] |= 1u << (c % 8);
+          atom->ascii[c] = 1;
       }
-    } else {
-      unsigned char c = (unsigned char) *p;
-      atom->bits[c / 8] |= 1u << (c % 8);
+    } else if ((unsigned char)*p < 128) {
+      unsigned char c = (unsigned char)*p;
+      atom->ascii[c] = 1;
     }
     p = end;
     atom->op = frontier ? 'f' : '1';
-    if (!frontier && p < ms.p_end) {
-      if (*p == '-') return NULL;  /* non-greedy */
-      if (*p == '?' || *p == '*' || *p == '+') atom->op = *p++;
+    if (!frontier && p < ms.p_end && (*p == '?' || *p == '*' || *p == '+' || *p == '-')) {
+      if (*p == '-') simple = false;
+      atom->op = *p++;
     }
   }
+  if (depth || ms.errmsg) return NULL;
 
-  /* A greedy run can only need to give back a byte if a following
-   * atom accepts it. Include all intervening optional atoms. */
-  unsigned char following[16] = {0};
-  for (size_t i = count; i > 0; i--) {
-    utf8_ascii_atom *a = &atoms[i - 1];
+  /* Greedy runs can only need to give back a byte if a following atom
+   * accepts it. Include all intervening optional atoms. */
+  unsigned char following[128] = {0};
+  for (size_t i = count; simple && i > 0; i--) {
+    utf8_atom *a = &atoms[i - 1];
     if (a->op == '(') continue;
-    for (size_t j = 0; j < sizeof(following); j++) {
-      if (following[j] & a->bits[j]) a->backtrack = true;
-      if (a->op == '?' || a->op == '*') following[j] |= a->bits[j];
-      else following[j] = a->bits[j];
+    for (size_t j = 0; j < 128; j++) {
+      if (a->op != '1' && a->op != 'f' && following[j] && a->ascii[j]) a->backtrack = true;
+      if (a->op == '?' || a->op == '*') following[j] |= a->ascii[j];
+      else following[j] = a->ascii[j];
     }
   }
-  memset(&atoms[count++], 0, sizeof(*atoms));
-  utf8_ascii_atom *result = malloc(count * sizeof(*atoms));
-  if (result) memcpy(result, atoms, count * sizeof(*atoms));
+  size_t bytes = count * sizeof(*atoms);
+  utf8_pattern *result = calloc(1, sizeof(*result) + bytes + sizeof(*atoms));
+  if (!result) return NULL;
+  memcpy(result->atoms, atoms, bytes);
+  result->count = count;
+  result->captures = captures;
+  result->simple = simple;
+  /* Opening captures do not consume input. Skip impossible starting
+   * positions before entering the generated matcher. */
+  const utf8_atom *first = result->atoms;
+  while (first->op == '(' || first->op == '[') first++;
+  result->first_literal = -1;
+  if (first->op == '1' || first->op == '+' || first->op == 'b') {
+    result->first = first;
+    if (first->op == 'b' || !strchr(".%[", *first->start))
+      result->first_literal = (unsigned char)*first->start;
+  }
   return result;
 }
 
-static bool ascii_accepts(const utf8_ascii_atom *atom, unsigned char c) {
+/* A small direct-mapped cache avoids repeated Unicode category searches.
+ * Store the code point with the result, so collisions only cause misses. */
+#define CLASS_CACHE_SIZE 64
+
+/* Compile each path only once, including unsuccessful attempts. */
+bool Lutf8_prepare_pattern(utf8_pattern *pattern, bool ascii) {
+  if (!pattern) return false;
+#ifdef LUTF8_JIT
+  if (ascii && pattern->simple) {
+    if (!pattern->tried_ascii) {
+      pattern->tried_ascii = true;
+      pattern->code = Lutf8_jit_compile(pattern->atoms, pattern->count);
+    }
+    if (pattern->code) return true;
+  }
+  if (!pattern->tried_unicode) {
+    pattern->tried_unicode = true;
+    pattern->unicode = Lutf8_jit_general(pattern->atoms, pattern->count);
+  }
+#endif
+  if (!ascii && !pattern->atoms[0].unicode) {
+    uint32_t *cache = calloc(pattern->count + 1, CLASS_CACHE_SIZE * sizeof(*cache));
+    if (cache) {
+      for (size_t i = 0; i <= pattern->count; i++)
+        pattern->atoms[i].unicode = cache + i * CLASS_CACHE_SIZE;
+    }
+  }
+  return true;
+}
+
+void Lutf8_free_pattern(utf8_pattern *pattern) {
+#ifdef LUTF8_JIT
+  if (pattern && pattern->code) Lutf8_jit_free(pattern->code);
+  if (pattern && pattern->unicode) Lutf8_jit_free(pattern->unicode);
+#endif
+  if (pattern) free(pattern->atoms[0].unicode);
+  free(pattern);
+}
+
+bool Lutf8_has_jit(const utf8_pattern *pattern) {
+  return pattern && (pattern->code || pattern->unicode);
+}
+
+utf8_jit_fn Lutf8_ascii_matcher(const utf8_pattern *pattern, size_t *captures) {
+  *captures = pattern->captures;
+  return pattern->code ? pattern->code : pattern->unicode;
+}
+
+static bool ascii_accepts(const utf8_atom *atom, unsigned char c) {
   assert(c < 128);
-  return (atom->bits[c / 8] & (1u << (c % 8))) != 0;
+  return atom->ascii[c];
+}
+
+/* Optional prefixes contribute possible starts until a required atom.
+ * A frontier constrains the current character even though it consumes none. */
+bool Lutf8_can_start(const utf8_pattern *pattern, unsigned char c) {
+  for (const utf8_atom *a = pattern->atoms; a->op; a++) {
+    if (a->op == '(' || a->op == '[' || a->op == ']') continue;
+    if (a->op == 'b') return c == (unsigned char)*a->start;
+    if (a->op == 'r' || a->op == '$') return true;
+    if (ascii_accepts(a, c)) return true;
+    if (a->op == '1' || a->op == '+' || a->op == 'f') return false;
+  }
+  return true;
 }
 
 static const char *match_ascii_atoms(
-  const utf8_ascii_atom *a, const char *text, const char *s, const char *end,
-  size_t *captures
+  const utf8_atom *a, const char *text, const char *s, const char *end,
+  utf8_capture *captures
 ) {
   for (; a->op; a++) {
     if (a->op == '(') {
-      *captures++ = (size_t) (s - text) + 1;
+      captures->start = (size_t)(s - text) + 1;
+      captures++->end = 0;
     } else if (a->op == 'f') {
       if (ascii_accepts(a, s > text ? s[-1] : 0) ||
           !ascii_accepts(a, s < end ? *s : 0)) return NULL;
@@ -1037,22 +1192,111 @@ static const char *match_ascii_atoms(
       return NULL;
     }
   }
-  *captures = 0;
   return s;
 }
 
-bool Lutf8_match_ascii(
-  const utf8_ascii_atom *pattern, const char *text, size_t len, size_t offset,
-  utf8_pattern_offset_writer_t writer, void *ctx
+static bool atom_accepts(const utf8_atom *atom, utfint ch) {
+  if (ch < 128) return ascii_accepts(atom, (unsigned char)ch);
+  if (*atom->start == '.') return true;
+  size_t key = ch % CLASS_CACHE_SIZE;
+  if (atom->unicode && atom->unicode[key] >> 1 == ch) return atom->unicode[key] & 1;
+  MatchState ms;
+  bool accepts = pattern_match_char(&ms, ch, atom->start, atom->end);
+  if (atom->unicode) atom->unicode[key] = (ch << 1) | accepts;
+  return accepts;
+}
+
+/* The portable matcher walks the same atoms as the general JIT. Only
+ * repetitions need a retry point, bounded by the pattern's atom count.
+ * ASCII class overlap alone cannot rule out backtracking on Unicode. */
+static const char *match_atoms(
+  const utf8_atom *a, const char *text, const char *s, const char *end,
+  utf8_capture *captures
+) {
+  for (; a->op; a++) {
+    switch (a->op) {
+      case '(':
+      case '[':
+        captures[a->capture].start = (size_t)(s - text) + 1;
+        captures[a->capture].end = 0;
+        break;
+      case ']':
+        captures[a->capture].end = (size_t)(s - text) + 1;
+        break;
+      case '$': return s == end ? s : NULL;
+      case 'b': s = Lutf8_balance(s, end, a); break;
+      case 'f': s = Lutf8_frontier(s, end, text, a); break;
+      case 'r': s = Lutf8_reference(s, end, text, &captures[a->capture]); break;
+      case '1': s = Lutf8_consume(s, end, a); break;
+      case '-':
+        while (s) {
+          const char *res = match_atoms(a + 1, text, s, end, captures);
+          if (res) return res;
+          s = Lutf8_consume(s, end, a);
+        }
+        return NULL;
+      default: { /* +, * or ? */
+        if (a->op == '+') {
+          s = Lutf8_consume(s, end, a);
+          if (!s) return NULL;
+        }
+        const char *min = s;
+        s = Lutf8_greedy(s, end, a);
+        if (!a[1].op) return s;
+        while (s > min) {
+          const char *res = match_atoms(a + 1, text, s, end, captures);
+          if (res) return res;
+          s = Lutf8_previous(min, s);
+        }
+        break;
+      }
+    }
+    if (!s) return NULL;
+  }
+  return s;
+}
+
+bool Lutf8_find_compiled(
+  const utf8_pattern *pattern, const char *text, size_t len,
+  size_t offset, bool anchored, bool ascii, utf8_match *match
 ) {
   if (!offset || offset > len + 1) return false;
-  size_t captures[LUA_MAXCAPTURES + 1];
-  const char *end = match_ascii_atoms(pattern, text, text + (offset - 1), text + len, captures);
-  if (!end || !writer(ctx, offset) || !writer(ctx, end - text)) return false;
-  for (int i = 0; captures[i]; i++) {
-    if (!writer(ctx, captures[i])) return false;
+  const char *s = text + (offset - 1), *end = text + len;
+  const utf8_atom *first = anchored ? NULL : pattern->first;
+  utf8_jit_fn code = ascii && pattern->code ? pattern->code : pattern->unicode;
+  for (;;) {
+    if (first) {
+      if (pattern->first_literal >= 0) {
+        s = memchr(s, pattern->first_literal, end - s);
+        if (!s) return false;
+      } else if (ascii) {
+        while (s < end && !ascii_accepts(first, *s)) s++;
+      } else {
+        while (s < end) {
+          utfint ch;
+          const char *next = utf8_decode(s, &ch, 0);
+          if (!next) return false;
+          if (atom_accepts(first, ch)) break;
+          s = next;
+        }
+      }
+      if (s == end) return false;
+    }
+    const char *res;
+    if (code) res = code(s, end, text, match->captures);
+    else if (ascii && pattern->simple)
+      res = match_ascii_atoms(pattern->atoms, text, s, end, match->captures);
+    else
+      res = match_atoms(pattern->atoms, text, s, end, match->captures);
+    if (res) {
+      match->first = (size_t)(s - text) + 1;
+      match->last = (size_t)(res - text);
+      match->count = pattern->captures;
+      return true;
+    }
+    if (anchored || s == end) return false;
+    s = ascii ? s + 1 : utf8_next(s, end);
   }
-  return true;
 }
 
 static const char *pattern_matchbalance(MatchState *ms, const char *s, const char **p) {
@@ -1101,6 +1345,51 @@ static const char *pattern_matchbalance(MatchState *ms, const char *s, const cha
     }
   }
   return NULL;
+}
+
+const char *Lutf8_consume(const char *s, const char *end, const utf8_atom *atom) {
+  if (s == end) return NULL;
+  unsigned char c = (unsigned char)*s;
+  if (c < 128) return ascii_accepts(atom, c) ? s + 1 : NULL;
+  utfint ch;
+  const char *next = utf8_decode(s, &ch, 0);
+  return next && atom_accepts(atom, ch) ? next : NULL;
+}
+
+const char *Lutf8_greedy(const char *s, const char *end, const utf8_atom *atom) {
+  const char *next;
+  while ((next = Lutf8_consume(s, end, atom))) {
+    s = next;
+    if (atom->op == '?') break;
+  }
+  return s;
+}
+
+const char *Lutf8_previous(const char *begin, const char *s) {
+  return utf8_prev(begin, s);
+}
+
+const char *Lutf8_frontier(const char *s, const char *end, const char *text, const utf8_atom *atom) {
+  utfint prev = 0, current = 0;
+  if (s > text) utf8_decode(utf8_prev(text, s), &prev, 0);
+  if (s < end) utf8_decode(s, &current, 0);
+  return !atom_accepts(atom, prev) && atom_accepts(atom, current) ? s : NULL;
+}
+
+const char *Lutf8_balance(const char *s, const char *end, const utf8_atom *atom) {
+  if (s == end) return NULL;
+  MatchState ms;
+  ms.src_end = end;
+  ms.p_end = atom->end;
+  const char *p = atom->start;
+  return pattern_matchbalance(&ms, s, &p);
+}
+
+const char *Lutf8_reference(const char *s, const char *end, const char *text, const utf8_capture *cap) {
+  if (!cap->end) return NULL;
+  size_t len = cap->end - cap->start;
+  if (len > (size_t)(end - s) || memcmp(text + (cap->start - 1), s, len)) return NULL;
+  return s + len;
 }
 
 static const char *pattern_match(MatchState *ms, const char *s, const char *p);
@@ -1575,6 +1864,9 @@ static bool Lutf8_find_from_byte(
   ms.byte_offsets = byte_offsets;
   int anchor = (*p == '^');
   if (anchor) p++;
+  /* A required leading ASCII literal can only occur at a UTF-8 boundary. */
+  bool literal = !anchor && ep - p > 1 && (unsigned char)*p < 128 &&
+    !strchr(SPECIALS ")", *p) && !strchr("*?-", p[1]);
   ms.matchdepth = MAXCCALLS;
   ms.src_init = s;
   ms.src_end = es;
@@ -1582,6 +1874,10 @@ static bool Lutf8_find_from_byte(
 
   do {
     const char *res;
+    if (literal) {
+      init = memchr(init, *p, es - init);
+      if (!init) break;
+    }
     ms.level = 0;
     ms.errmsg = NULL;
     res = pattern_match(&ms, init, p);
@@ -1626,12 +1922,12 @@ bool Lutf8_find_noalloc_from_byte(
 
 bool Lutf8_find_byte_offsets(
   const char* s, size_t len,
-  const char* pattern, size_t pattern_len, size_t byte_offset,
+  const char* pattern, size_t pattern_len, size_t byte_offset, bool plain,
   utf8_pattern_offset_writer_t writer, void* writer_ctx,
   const char** errmsg
 ) {
   return Lutf8_find_from_byte(s, len, pattern, pattern_len, byte_offset,
-    false, true, writer, writer_ctx, errmsg, true);
+    plain, true, writer, writer_ctx, errmsg, true);
 }
 
 utf8_pattern_result_result_t Lutf8_match(

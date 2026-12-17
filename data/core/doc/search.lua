@@ -22,6 +22,19 @@ local search = {}
 ---@type core.doc.searchoptions
 local default_opt = {}
 
+-- Navigation, match counting and replacement share the current query.
+local last_pattern, compiled_pattern
+
+---@param text string
+---@return utf8extra.pattern
+function search.compile_pattern(text)
+  if text ~= last_pattern then
+    compiled_pattern = utf8extra.compile(text)
+    last_pattern = text
+  end
+  return compiled_pattern
+end
+
 ---Helper to initialize search.find() parameters to sane defaults.
 ---@param doc core.doc
 ---@param line integer
@@ -56,10 +69,24 @@ local function regex_func(text, re, index, _)
   return s, e
 end
 
+local function is_word_char(text, byte, binary)
+  if binary or text:byte(byte) < 128 then
+    return text:find("^[%w_]", byte)
+  end
+  -- The byte before a match may be the end of a multibyte character.
+  return text:ufind_offsets("^[%w_]", text:uoffset(0, byte))
+end
+
+---Check the characters adjacent to an inclusive byte range.
+function search.is_whole_match(text, first, last, binary)
+  return (first == 1 or not is_word_char(text, first - 1, binary))
+    and (last >= #text or not is_word_char(text, last + 1, binary))
+end
+
 ---Perform a reverse/backward search.
----@param func fun(s:string, pattern:string|regex, init:integer, plain:boolean)
+---@param func fun(s:string, pattern:string|regex|utf8extra.pattern, init:integer, plain:boolean)
 ---@param text string
----@param pattern string|regex
+---@param pattern string|regex|utf8extra.pattern
 ---@param index integer
 ---@param plain boolean
 local function rfind(func, text, pattern, index, plain)
@@ -91,6 +118,9 @@ function search.find(doc, line, col, text, opt)
   if opt.regex then
     pattern = regex.compile(text, opt.no_case and "i" or "")
     search_func = regex_func
+  elseif opt.pattern and not doc.binary then
+    pattern = search.compile_pattern(text)
+    search_func = string.ufind_offsets
   end
   local start, finish, step = line, #doc.lines, 1
   if opt.reverse then
@@ -105,33 +135,21 @@ function search.find(doc, line, col, text, opt)
     if opt.no_case and not opt.regex and not opt.pattern then
       line_text = line_text:ulower()
     end
-    local s, e = col, col
-    local matches
-    repeat
-      matches = true
+    local index = col
+    while true do
+      local s, e
       if opt.reverse then
-        s, e = rfind(search_func, line_text, pattern, e - 1, plain)
+        s, e = rfind(search_func, line_text, pattern, index - 1, plain)
       else
-        s, e = search_func(line_text, pattern, e, plain)
+        s, e = search_func(line_text, pattern, index, plain)
       end
-      if opt.whole_word and s and e then
-        if
-          (s ~= 1 and line_text:sub(s - 1, s - 1):match("[%w_]"))
-          or
-          (e ~= line_len and line_text:sub(e + 1, e + 1):match("[%w_]"))
-        then
-          matches = false
-          if opt.reverse then e = e - 1 else e = e + 1 end
-          if e == line_len then s = nil e = nil break end
-        end
-      end
-    until matches == true or not e or e < s or e >= line_len
-    if s then
-      if e >= s and (e ~= line_len or s ~= e) then
+      if not s or e < s or s == line_len then break end
+      if not opt.whole_word or search.is_whole_match(line_text, s, e, doc.binary) then
         local col2 = e == line_len and e or e + 1
         doc:add_search_selection(line, s, line, col2)
         return line, s, line, col2
       end
+      index = opt.reverse and s or e + 1
     end
     col = opt.reverse and -1 or 1
   end

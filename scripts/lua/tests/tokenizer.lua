@@ -22,13 +22,11 @@ test.describe("tokenizer", function()
     config.native_tokenizer = true
     test.ok(tokenizer.set_use_native(true))
     test.equal(tokenizer.is_using_native(), true)
-    tokenizer.tokenize(syntax, "123", string.char(0))
-    test.type(tokenizer._tokenizer_native_text_arena, "userdata")
-    test.type(tokenizer._tokenizer_native_token_arena, "userdata")
+    tokenizer.tokenize(syntax, "é123", string.char(0))
+    test.type(tokenizer._tokenizer_native_arena, "userdata")
     tokenizer.set_use_native(false)
     test.equal(tokenizer.is_using_native(), false)
-    test.equal(tokenizer._tokenizer_native_text_arena, nil)
-    test.equal(tokenizer._tokenizer_native_token_arena, nil)
+    test.equal(tokenizer._tokenizer_native_arena, nil)
     tokenizer.set_use_native(true)
     test.equal(tokenizer.is_using_native(), true)
     config.native_tokenizer = original
@@ -52,9 +50,8 @@ test.describe("tokenizer", function()
     }
 
     tokenizer.set_use_native(true)
-    tokenizer.tokenize(syntax, [["123"]], string.char(0))
-    test.type(tokenizer._tokenizer_native_text_arena, "userdata")
-    test.type(tokenizer._tokenizer_native_token_arena, "userdata")
+    tokenizer.tokenize(syntax, [["é123"]], string.char(0))
+    test.type(tokenizer._tokenizer_native_arena, "userdata")
     test.type(syntax._tokenizer_native_cache, "userdata")
     test.type(nested._tokenizer_native_cache, "userdata")
 
@@ -117,7 +114,11 @@ test.describe("tokenizer", function()
       symbols = {}
     }
 
+    local native = require "tokenizer"
+    test.not_ok(native.get_syntax_stats(syntax).pattern_stats[1].jit)
     local tokens, state = tokenizer.tokenize(syntax, "static const", string.char(0))
+    local stats = native.get_syntax_stats(syntax)
+    test.equal(stats.pattern_stats[1].jit, utf8extra.compile(syntax.patterns[1].pattern):is_jit())
     test.equal(state, string.char(0))
     test.same(tokens, {
       "keyword", "static",
@@ -136,7 +137,18 @@ test.describe("tokenizer", function()
     test.equal(native.get_syntax_stats(syntax).fallback_match_calls, 0)
     test.same(native.tokenize(syntax, "café_end"),
       { "symbol", "café", "operator", "_", "keyword", "end" })
-    test.ok(native.get_syntax_stats(syntax).fallback_match_calls > 0)
+    test.equal(native.get_syntax_stats(syntax).fallback_match_calls, 0)
+  end)
+
+  test.test("keeps compiled whitespace and letter classes on mixed UTF-8 lines", function()
+    local native = require "tokenizer"
+    local syntax = { patterns = {
+      { pattern = "%s+", type = "normal" },
+      { pattern = "%a+", type = "symbol" }
+    }, symbols = {} }
+    local text = (" "):rep(1024) .. "café"
+    test.same(native.tokenize(syntax, text), { "symbol", text })
+    test.equal(native.get_syntax_stats(syntax).fallback_match_calls, 0)
   end)
 
   test.test("tokenizes common language pattern shapes with native fast paths", function()
@@ -197,7 +209,7 @@ test.describe("tokenizer", function()
     test.equal(#stats.pattern_stats, 3)
   end)
 
-  test.test("keeps non-ascii identifiers on the utf8 pattern fallback", function()
+  test.test("matches identifiers containing non-ASCII characters", function()
     local syntax = {
       patterns = {
         { pattern = "[%a_][%w_]*", type = "symbol" },

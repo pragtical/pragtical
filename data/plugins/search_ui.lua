@@ -167,17 +167,6 @@ local Results = {
   complete = true
 }
 
-local function is_whole_match(line_text, col1, col2)
-  if
-    (col1 ~= 1 and line_text:sub(col1-1, col1-1):match("[%w_]"))
-    or
-    (col2 ~= #line_text and line_text:sub(col2+1, col2+1):match("[%w_]"))
-  then
-    return false
-  end
-  return true
-end
-
 -- Keep both the first match and the running total responsive while typing.
 local function search_budget(doc, update)
   local change_id = doc:get_change_id()
@@ -216,9 +205,14 @@ function Results:find(text, doc)
   end
 
   local pattern
+  local query = text
+  local find = string.find
   if regexcheck:is_toggled() then
     pattern = regex.compile(text, no_case and "i" or "")
     if not pattern then return self:clear() end
+  elseif not plain and not doc.binary then
+    query = search.compile_pattern(text)
+    find = string.ufind_offsets
   end
 
   self.text = text
@@ -246,10 +240,10 @@ function Results:find(text, doc)
             -- Count the same full match as search.find, excluding captures.
             first, last = pattern:find(line, start)
           else
-            first, last = line:find(text, start, plain)
+            first, last = find(line, query, start, plain)
           end
           if not first or last < first then break end
-          if not whole or is_whole_match(line, first, last) then
+          if not whole or search.is_whole_match(line, first, last, doc.binary) then
             count = count + 1
             lines[count], cols[count] = i, first
           end
@@ -476,7 +470,8 @@ local function find_replace()
             replacement = rexpr:gsub(subject, replacement, 1)
           elseif pattern then
             subject = doc:get_text(n1, nc1, n2, nc2)
-            replacement = subject:gsub(pattern, replacement, 1)
+            local gsub = doc.binary and string.gsub or string.ugsub
+            replacement = gsub(subject, pattern, replacement, 1)
           end
           local new_len = #replacement
           local old_len = nc2 - nc1

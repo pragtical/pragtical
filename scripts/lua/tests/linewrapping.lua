@@ -992,6 +992,46 @@ test.describe("word wrapping", function()
     end
   end)
 
+  test.test("edited long lines wrap like a fresh layout and draw only nearby rows", function(c)
+    local view = make_view(("one\ttwo é three "):rep(400) .. "\n")
+    c.docs[1] = view.doc
+    local font = view:get_font()
+    local width = font:get_width("one two three")
+    LineWrapping.reconstruct_breaks(view, font, width)
+    local function check()
+      local starts = LineWrapping.compute_line_breaks(view.doc, font, 1, width, "word")
+      test.same(view:get_line_wraps(1), starts)
+    end
+    view.doc:insert(1, #view.doc.lines[1], " word")
+    check()
+    view.doc:remove(1, 3001, 1, 3010)
+    check()
+    view.doc:undo()
+    check()
+    local lh = view:get_line_height()
+    with_draw_text(function(calls)
+      local height = view:draw_line_text(1, 0, -200 * lh)
+      test.equal(height, wrapped_rows_for_line(view, 1) * lh)
+      test.ok(#calls > 0 and #calls <= math.ceil(view.size.y / lh) + 2)
+    end)
+  end)
+
+  test.test("finished highlighting rewraps a long line when its font changes", function(c)
+    config.plugins.linewrapping.require_tokenization = true
+    local text = ("a"):rep(4200) .. "\n"
+    local view = make_view(text)
+    c.docs[1] = view.doc
+    local font, lines = view:get_font(), view.doc.highlighter.lines
+    style.syntax_fonts.keyword = font:copy(font:get_size() * 2)
+    lines[1] = { first_line = true, text = text, tokens = { "incomplete", text }, resume = {} }
+    LineWrapping.update_docview_breaks(view)
+    local old_count = wrapped_rows_for_line(view, 1)
+    lines[1] = { first_line = true, text = text, tokens = { "keyword", text } }
+    view.doc.highlighter:update_notify(1, 0)
+    LineWrapping.update_docview_breaks(view)
+    test.ok(wrapped_rows_for_line(view, 1) > old_count)
+  end)
+
   test.test("oversized word detection includes fonts in subsequent syntax tokens", function(c)
     config.plugins.linewrapping.require_tokenization = true
     local text = "-- xxxxxxxxYY\n"

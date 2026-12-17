@@ -5,7 +5,9 @@ test.describe("string utf8 wrappers", function()
     local aliases = {
       ubyte = "byte",
       uchar = "char",
+      ucompile = "compile",
       ufind = "find",
+      ufind_offsets = "find_offsets",
       ugmatch = "gmatch",
       ugsub = "gsub",
       ulen = "len",
@@ -37,6 +39,90 @@ test.describe("string utf8 wrappers", function()
     for string_name, utf8_name in pairs(aliases) do
       test.type(string[string_name], "function", "missing string." .. string_name)
       test.equal(string[string_name], utf8extra[utf8_name])
+    end
+  end)
+
+  test.test("finds UTF-8 patterns using inclusive byte offsets", function()
+    local s = "😀 ÁÉ aba ΩΨ"
+    test.same({s:ufind("(%u+)")}, {3, 4, "ÁÉ"})
+    test.same({s:ufind_offsets("()(%u+)()")}, {6, 9})
+    test.same({s:ufind_offsets("%u+", 10)}, {15, 18})
+    test.same({s:ufind_offsets("^%u+", -4)}, {15, 18})
+    test.same({s:ufind_offsets("$")}, {19, 18})
+    test.same({string.ufind_offsets("é.a", ".", 1, true)}, {3, 3})
+    test.is_nil(s:ufind_offsets("%u+", 1, true))
+    test.error(function() s:ufind_offsets(".", 2) end, "continuation byte")
+    test.error(function() s:ufind_offsets("[") end, "malformed pattern")
+    for _, op in ipairs { "?", "*", "-" } do
+      test.same({s:ufind_offsets("x" .. op .. "%u+")}, {6, 9})
+    end
+  end)
+
+  test.test("matches ASCII classes like the Unicode matcher", function()
+    for class in ("acdglpstuwxzACDGLPSTUWXZ"):gmatch(".") do
+      local pattern = "%" .. class
+      local compiled = string.ucompile(pattern)
+      for i = 0, 127 do
+        local s = string.char(i)
+        test.equal(s:ufind_offsets(pattern), (s:ufind(pattern)))
+        test.equal(compiled:find_offsets(s), (s:ufind(pattern)))
+      end
+    end
+  end)
+
+  test.test("reuses compiled patterns with the same UTF-8 byte ranges", function()
+    for _, source in ipairs {
+      "SQLITE_%u+", "%f[%a][%a_][%w_]*%f[%W]", "%u+%f[%z]", "a?b*c+",
+      "a+ab", "^%u+", "()a+()", "%b()", "(%a+)%s+%1", "a.-b", "%z+", "%s*",
+      "abcdefghijklmnop%u+", "abcdefghijklmno()", "()漢字仮名%d+"
+    } do
+      local p = utf8extra.compile(source)
+      test.type(p:is_jit(), "boolean")
+      for _, s in ipairs {
+        "", "aab_1 abc", "XYZ", "a\0\0a", "xx (ab) abc abc", "SQLITE_X",
+        "😀 SQLITE_ÁÉ", string.rep("x", 300) .. "ABC", string.rep("界", 110) .. "Ω",
+        "abcdefghijklmno", "abcdefghijklmnopABC", "xabcdefghijklmnoQ",
+        "xabcdefghijklmnXQ", "漢字仮", "é漢字仮名123"
+      } do
+        for _, init in ipairs { 1, s:uoffset(2) or 1, #s + 1 } do
+          local expected = {s:ufind_offsets(source, init)}
+          test.same({p:find_offsets(s, init)}, expected)
+          test.same({s:ufind_offsets(p, init)}, expected)
+        end
+      end
+    end
+    local p = string.ucompile("%u+")
+    test.same({string.ufind_offsets("A%u+", p, 1, true)}, {2, 4})
+    test.same({p:find_offsets("éABC", -3)}, {3, 5})
+    test.error(function() p:find_offsets("é", 2) end, "continuation byte")
+    test.error(function() string.ucompile("["):find_offsets("a") end, "malformed pattern")
+  end)
+
+  test.test("compiled classes handle Unicode cache collisions and backtracking", function()
+    -- U+00C1 and U+0101 share a cache slot but have different case.
+    local upper = string.ucompile("%u+")
+    test.same({upper:find("ÁāÁ")}, {1, 1})
+    test.same({upper:find("āÁā")}, {2, 2})
+    -- These classes overlap only outside the ASCII lookup table.
+    local word = string.ucompile("[é]+()é%f[%A]")
+    test.same({word:find("😀ééé!")}, {2, 4, 4})
+    test.same({word:find_offsets("😀ééé!")}, {5, 10})
+  end)
+
+  test.test("compiled patterns preserve captures and UTF-8 character indices", function()
+    local text = "😀 ÁÉ ÁÉ «α«β»»"
+    local p = string.ucompile("()(%u+)%s+%2()")
+    test.same({p:find(text)}, {3, 7, 3, "ÁÉ", 8})
+    test.same({text:umatch(p)}, {3, "ÁÉ", 8})
+    test.same({p:find_offsets(text)}, {6, 14})
+    test.same({text:ugsub(p, "[%2]")}, {"😀 [ÁÉ] «α«β»»", 1})
+    test.equal(string.ucompile("%b«»"):match(text), "«α«β»»")
+    test.equal(string.ucompile("^(.-)%s+%u+$"):match("αβ Δ"), "αβ")
+    test.same({string.ucompile("(%a+)()é"):match("café")}, {"caf", 4})
+    for _, iterator in ipairs { string.ucompile("()"):gmatch("é😀"), ("é😀"):ugmatch("()") } do
+      local positions = {}
+      for i in iterator do positions[#positions + 1] = i end
+      test.same(positions, {1, 2, 3})
     end
   end)
 

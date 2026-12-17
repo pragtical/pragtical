@@ -135,6 +135,10 @@ function renderer.font:copy(size, options) end
 ---@param chars integer Also known as tab width.
 function renderer.font:set_tab_size(chars) end
 
+---Whether optional ligatures are enabled on this font or any font in the group.
+---@return boolean
+function renderer.font:has_ligatures() end
+
 ---
 ---Get the width in pixels of the given text when
 ---rendered with this font.

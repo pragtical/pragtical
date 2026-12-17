@@ -62,6 +62,16 @@ local function assert_grid_visible(pixels)
   end
 end
 
+test.describe("renderer fonts", function()
+  test.test("reports ligatures in any member of a font group", function()
+    local plain = new_font(14, "grayscale")
+    local joined = plain:copy(14, { ligatures = true })
+    test.not_ok(plain:has_ligatures())
+    test.ok(joined:has_ligatures())
+    test.ok(renderer.font.group({ plain, joined }):has_ligatures())
+  end)
+end)
+
 test.describe("renderer glyph atlases", function()
   test.test("preserves new and cached glyphs across upload barriers", function()
     for _, antialiasing in ipairs {"grayscale", "subpixel"} do

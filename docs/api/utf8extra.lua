@@ -12,9 +12,63 @@ utf8extra = {}
 ---@return ...
 function utf8extra.byte(s, i, j) end
 
+---Reusable UTF-8 Lua pattern. A portable matcher uses the compiled pattern
+---when JIT compilation is unavailable. Unsupported or malformed patterns
+---use the regular matcher and its error handling.
+---@class utf8extra.pattern
+local pattern = {}
+
+---Whether this pattern has generated native code.
+---@return boolean
+function pattern:is_jit() end
+
+---Return one-based character indices and any captures, just like string.ufind.
+---@param s string
+---@param init? integer
+---@return integer? first
+---@return integer? last
+---@return ... captured
+function pattern:find(s, init) end
+
+---Return captures or the full match if the pattern has no captures.
+---@param s string
+---@param init? integer
+---@return ... captured
+function pattern:match(s, init) end
+
+---Iterate through the matches in the subject.
+---@param s string
+---@return fun(): ...
+function pattern:gmatch(s) end
+
+---Replace matches in the subject.
+---@param s string
+---@param repl string|table|function
+---@param limit? integer
+---@return string
+---@return integer count
+function pattern:gsub(s, repl, limit) end
+
+---Search the subject with this pattern. Returns only the full match.
+---@param s string
+---@param init? integer One-based byte position at a character boundary.
+---@return integer? first
+---@return integer? last Inclusive end byte.
+function pattern:find_offsets(s, init) end
+
+---Compile once and reuse the pattern with its methods or the string.u* functions.
+---```lua
+---local upper = string.ucompile("%u+")
+---local first, last = upper:find("é ÁÉ")  -- 3, 4
+---local word = upper:match("é ÁÉ")        -- "ÁÉ"
+---```
+---@param pattern string
+---@return utf8extra.pattern
+function utf8extra.compile(pattern) end
+
 ---UTF-8 equivalent of string.find
 ---@param s string
----@param pattern string
+---@param pattern string|utf8extra.pattern
 ---@param init? integer
 ---@param plain? boolean
 ---@return integer start
@@ -22,16 +76,26 @@ function utf8extra.byte(s, i, j) end
 ---@return ... captured
 function utf8extra.find(s, pattern, init, plain) end
 
+---Search with UTF-8 Lua patterns and return only the full match's inclusive
+---byte offsets. An empty match ends one byte before it starts.
+---@param s string
+---@param pattern string|utf8extra.pattern
+---@param init? integer One-based byte position at a character boundary. Negative positions count from the end.
+---@param plain? boolean Search literally when true.
+---@return integer? first First byte of the match, or nil if absent.
+---@return integer? last Last byte of the match.
+function utf8extra.find_offsets(s, pattern, init, plain) end
+
 ---UTF-8 equivalent of string.gmatch
 ---@param s string
----@param pattern string
+---@param pattern string|utf8extra.pattern
 ---@param init? integer
 ---@return fun():string, ...
 function utf8extra.gmatch(s, pattern, init) end
 
 ---UTF-8 equivalent of string.gsub
 ---@param s string
----@param pattern string
+---@param pattern string|utf8extra.pattern
 ---@param repl string|table|function
 ---@param n integer
 ---@return string
@@ -45,7 +109,7 @@ function utf8extra.lower(s) end
 
 ---UTF-8 equivalent of string.match
 ---@param s string
----@param pattern string
+---@param pattern string|utf8extra.pattern
 ---@param init? integer
 ---@return string | number captured
 function utf8extra.match(s, pattern, init) end

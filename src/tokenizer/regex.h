@@ -79,7 +79,7 @@ typedef enum {
   REGEX_OPTION_NO_UTF_CHECK = PCRE2_NO_UTF_CHECK
 } RegexOption;
 
-regex_pattern_result regex_pattern_init(const char* pattern, size_t pattern_len);
+regex_pattern_result regex_pattern_init(const char* pattern, size_t pattern_len, bool anchored);
 void regex_pattern_uninit(regex_pattern* regex);
 char* regex_result_get_detailed_errormsg(regex_pattern_result result);
 

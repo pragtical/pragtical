@@ -16,6 +16,7 @@ pragtical_sources = [
     'tokenizer/arena.c',
     'tokenizer/regex.c',
     'tokenizer/lutf8.c',
+    'tokenizer/lutf8_jit.c',
     'api/encoding.c',
     'api/diff.c',
     'api/utils/helpers.c',

@@ -4,7 +4,9 @@
 
 string.ubyte = utf8extra.byte
 string.uchar = utf8extra.char
+string.ucompile = utf8extra.compile
 string.ufind = utf8extra.find
+string.ufind_offsets = utf8extra.find_offsets
 string.ugmatch = utf8extra.gmatch
 string.ugsub = utf8extra.gsub
 string.ulen = utf8extra.len

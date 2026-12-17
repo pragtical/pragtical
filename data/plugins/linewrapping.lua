@@ -107,94 +107,161 @@ config.plugins.linewrapping = common.merge({
 ---@class plugins.linewrapping
 local LineWrapping = {}
 
--- Optimzation function. The tokenizer is relatively slow (at present), and
--- so if we don't need to run it, should be run sparingly.
-local function spew_tokens(doc, line) if line < math.huge then return math.huge, "normal", doc:get_utf8_line(line) end end
-local function get_tokens(doc, line)
-  if config.plugins.linewrapping.require_tokenization then
-    return doc.highlighter:each_token(line)
-  end
-  return spew_tokens, doc, line
-end
+-- Keep color-only token boundaries out of the layout. The highlighter can
+-- split its temporary "incomplete" tail differently on each pass.
+local LONG_LINE = 4096
 
----Check whether the word after a candidate break fits on a continuation row.
----Reuse cached syntax tokens so font changes inside a word retain their widths.
----@param doc core.doc
----@param default_font renderer.font
----@param line integer
----@param token_idx number Token index, or math.huge for untokenized text
----@param token_col integer Byte column within that token
----@param indent_size integer
----@param width number Available row width
----@param xoffset number Continuation indentation width
----@return boolean fits
-local function word_fits(doc, default_font, line, token_idx, token_col, indent_size, width, xoffset)
-  local tokens = config.plugins.linewrapping.require_tokenization
-    and doc.highlighter:get_line(line).tokens or { "normal", doc:get_utf8_line(line) }
-  if token_idx == math.huge then token_idx = 1 end
-  for idx = token_idx, #tokens, 2 do
-    local text = tokens[idx + 1]
-    local space = text:find("%s", token_col)
-    local font = get_font(default_font, tokens[idx], indent_size)
-    xoffset = xoffset + get_width(font, text:sub(token_col, (space or #text + 1) - 1), xoffset)
-    if xoffset > width then return false end
-    if space then return true end
-    token_col = 1
+local function measure_line(doc, line, text, font, width, indent_size)
+  local fits = #text < LONG_LINE
+  if not config.plugins.linewrapping.require_tokenization then
+    return nil, fits and get_width(font, text, 0) <= width
   end
-  return true
-end
 
--- Computes the breaks for a given line, width and mode. Returns a list of columns
--- at which the line should be broken.
-function LineWrapping.compute_line_breaks(doc, default_font, line, width, mode)
-  local xoffset, last_i, i, last_space, last_width, begin_width = 0, 1, 1, nil, 0, 0
-  local last_space_token, last_space_col
-  local splits = { 1 }
-  -- Keep leading indentation with at least one character of the first word.
-  local first_text_col = mode == "word"
-    and (doc.lines[line]:find("%S") or #doc.lines[line] + 1) or 0
-  local _, indent_size = doc:get_indent_info()
-  default_font:set_tab_size(indent_size)
-  for idx, type, text in get_tokens(doc, line) do
-    local token_start = i
-    local font = get_font(default_font, type, indent_size)
-    if idx == 1 or idx == math.huge and config.plugins.linewrapping.indent then
-      local _, indent_end = text:find("^%s+")
-      if indent_end then
-        begin_width = get_width(font, text:sub(1, indent_end), 0)
-      end
+  local tokens = doc.highlighter:get_line(line).tokens
+  local runs, previous, col, x = nil, font, 1, 0
+  for i = 1, #tokens, 2 do
+    local current = get_font(font, tokens[i], indent_size)
+    if current ~= previous then
+      runs = runs or { { col = 1, font = font } }
+      runs[#runs + 1] = { col = col, font = current }
+      previous = current
     end
-    local w = get_width(font, text, xoffset)
-    if xoffset + w > width then
-      for char in common.utf8_graphemes(text) do
-        w = get_width(font, char, xoffset)
-        xoffset = xoffset + w
-        if xoffset > width and i > first_text_col then
-          if mode == "word" and last_space and word_fits(
-            doc, default_font, line, last_space_token, last_space_col, indent_size, width, begin_width
-          ) then
-            table.insert(splits, last_space + 1)
-            xoffset = begin_width + (xoffset - last_width)
-          else
-            table.insert(splits, i)
-            xoffset = begin_width
-            w = get_width(font, char, xoffset)
-            xoffset = xoffset + w
-          end
-          last_space = nil
-        elseif char == ' ' and i > first_text_col then
-          last_space = i
-          last_width = xoffset
-          last_space_token, last_space_col = idx, i - token_start + 2
+    local token = tokens[i + 1]
+    if fits then
+      x = x + get_width(current, token, x)
+      fits = x <= width
+    end
+    col = col + #token
+  end
+  return runs, fits
+end
+
+-- Each row starts with only the continuation indent. Re-evaluate the word
+-- that moved to this row, including tabs whose width depends on the new X.
+local function wrap_rows(text, font, runs, width, mode, first_text, indent, layout, previous, edit_col)
+  local starts = { 1 }
+  local old, next_row, delta, changed_end
+  if layout and previous and edit_col and edit_col > first_text
+    and previous.indent == indent and previous.tab == layout.tab
+    and previous.font == font and previous.size == layout.size
+    and previous.width == width and previous.mode == mode then
+    old = previous.starts
+    -- Back up past the edited grapheme and any word that could move
+    -- between the previous row and this one.
+    local row = #old
+    while row > 1 and old[row] >= edit_col do row = row - 1 end
+    row = math.max(1, row - 2)
+    for i = 2, row do starts[i] = old[i] end
+    next_row = row + 1
+    delta = #text - previous.len
+    changed_end = edit_col + math.max(delta, 0)
+  end
+
+  local advances, run = {}, 1
+  local function advance(pos, char, x)
+    if runs then
+      while runs[run].col > pos do run = run - 1 end
+      while runs[run + 1] and runs[run + 1].col <= pos do run = run + 1 end
+      return get_width(runs[run].font, char, x)
+    end
+    if char == "\t" or #char > 1 then return get_width(font, char, x) end
+    local w = advances[char]
+    if not w then
+      w = get_width(font, char, 0)
+      advances[char] = w
+    end
+    return w
+  end
+
+  -- Between ASCII bytes the next grapheme boundary is known, except for
+  -- CRLF. Let the Unicode iterator handle combining marks and emoji.
+  local indices, cursor
+  local function next_col(i)
+    local byte, following = text:byte(i, i + 1)
+    if byte < 128 and byte ~= 13 and (following or 0) < 128 then return i + 1 end
+    if cursor ~= i then indices = utf8extra.grapheme_indices(text, i) end
+    local _, last = indices()
+    cursor = last + 1
+    return cursor
+  end
+
+  -- Stop at the first overflow, even for a megabyte-long unbroken word.
+  local function word_fits(start)
+    local x, i = indent, start
+    while i <= #text do
+      local after = next_col(i)
+      local char = text:sub(i, after - 1)
+      if char:find("%s") then return true end
+      x = x + advance(i, char, x)
+      if x > width then return false end
+      i = after
+    end
+    return true
+  end
+
+  local function next_break(start)
+    local x = start == 1 and 0 or indent
+    local word, i = nil, start
+    while i <= #text do
+      local after = next_col(i)
+      local char = text:sub(i, after - 1)
+      x = x + advance(i, char, x)
+      -- Keep leading indentation with the first character of the first word.
+      if i > start and (mode ~= "word" or i > first_text) then
+        if x > width then
+          if word and word_fits(word) then return word end
+          return i
         end
-        i = i + #char
+        if mode == "word" and char == " " then word = after end
       end
-    else
-      xoffset = xoffset + w
-      i = i + #text
+      i = after
     end
   end
-  return splits, begin_width
+
+  while true do
+    local split = next_break(starts[#starts])
+    if not split then break end
+    starts[#starts + 1] = split
+    -- A matching boundary past the edit starts with the same indent and
+    -- the same remaining text. No need to measure the rest of the line.
+    if old and split > changed_end then
+      while old[next_row] and old[next_row] + delta < split do next_row = next_row + 1 end
+      if old[next_row] and old[next_row] + delta == split then
+        for j = next_row + 1, #old do starts[#starts + 1] = old[j] + delta end
+        break
+      end
+    end
+  end
+  return starts
+end
+
+-- Return the byte columns of row starts and the continuation indent.
+function LineWrapping.compute_line_breaks(doc, font, line, width, mode, previous, edit_col)
+  local text = doc:get_utf8_line(line)
+  local _, indent_size = doc:get_indent_info()
+  if not config.plugins.linewrapping.require_tokenization then
+    font = style.syntax_fonts.normal or font
+  end
+  font:set_tab_size(indent_size)
+  local runs, fits = measure_line(doc, line, text, font, width, indent_size)
+  local first_text = text:find("%S") or #text + 1
+  local indent = 0
+  if config.plugins.linewrapping.indent and first_text > 1 then
+    local first_font = runs and runs[2].col == 1 and runs[2].font or font
+    indent = get_width(first_font, text:sub(1, first_text - 1), 0)
+  end
+  if fits then return { 1 }, indent end
+
+  -- A change in syntax can affect fonts far from the edit. Reuse row
+  -- boundaries only for single-font lines with unchanged metrics.
+  local layout
+  if not runs and #text >= LONG_LINE and not doc.binary then
+    layout = { len = #text, indent = indent, tab = indent_size,
+      font = font, size = font:get_size(), width = width, mode = mode }
+  end
+  local starts = wrap_rows(text, font, runs, width, mode, first_text, indent, layout, previous, edit_col)
+  if layout then layout.starts = starts end
+  return starts, indent, layout
 end
 
 local function rebuild_line_to_idx(docview)
@@ -210,20 +277,21 @@ local function rebuild_line_to_idx(docview)
   docview.wrapped_line_to_idx = line_to_idx
 end
 
-local function compute_line_rows(docview, line, width)
-  local breaks, begin_width = LineWrapping.compute_line_breaks(
-    docview.doc,
-    docview.wrapped_settings.font,
-    line,
-    width,
-    config.plugins.linewrapping.mode
+local function append_line_rows(view, line, rows, edit_col)
+  local settings = view.wrapped_settings
+  local breaks, indent, layout = LineWrapping.compute_line_breaks(
+    view.doc, settings.font, line, settings.width,
+    config.plugins.linewrapping.mode, settings.layouts[line], edit_col
   )
-  local rows = {}
+  settings.layouts[line] = layout
+  local highlighting = view.doc.highlighter.lines[line]
+  settings.pending[line] = config.plugins.linewrapping.require_tokenization
+    and highlighting and highlighting.resume and true or nil
   for i = 1, #breaks do
     rows[#rows + 1] = line
     rows[#rows + 1] = breaks[i]
   end
-  return rows, begin_width
+  return indent
 end
 
 local function clear_pending_resize(docview)
@@ -244,14 +312,9 @@ function LineWrapping.reconstruct_breaks(docview, default_font, width)
     docview.wrapped_line_to_idx = { }
     -- one element per actual line; gives the indent width for the acutal line
     docview.wrapped_line_offsets = { }
-    docview.wrapped_settings = { ["width"] = width, ["font"] = default_font }
-    for i = 1, #doc.lines do
-      local breaks, offset = LineWrapping.compute_line_breaks(doc, default_font, i, width, config.plugins.linewrapping.mode)
-      docview.wrapped_line_offsets[#docview.wrapped_line_offsets + 1] = offset
-      for k, col in ipairs(breaks) do
-        docview.wrapped_lines[#docview.wrapped_lines + 1] = i
-        docview.wrapped_lines[#docview.wrapped_lines + 1] = col
-      end
+    docview.wrapped_settings = { width = width, font = default_font, layouts = {}, pending = {} }
+    for line = 1, #doc.lines do
+      docview.wrapped_line_offsets[line] = append_line_rows(docview, line, docview.wrapped_lines)
     end
     rebuild_line_to_idx(docview)
   else
@@ -263,71 +326,44 @@ function LineWrapping.reconstruct_breaks(docview, default_font, width)
   docview:invalidate_visual_lines()
 end
 
--- When we have an insertion or deletion, we have four sections of text.
--- 1. The unaffected section, located prior to the cursor. This is completely ignored.
--- 2. The beginning of the affected line prior to the insertion or deletion. Begins on column 1 of the selection.
--- 3. The removed/pasted lines.
--- 4. Every line after the modification, begins one line after the selection in the initial document.
-function LineWrapping.update_breaks(docview, old_line1, old_line2, net_lines)
-  if not docview.wrapped_settings
-  or not docview.wrapped_lines
-  or not docview.wrapped_line_to_idx
-  or not docview.wrapped_line_offsets then
-    LineWrapping.update_docview_breaks(docview)
+-- Single-line edits keep their prefix and any unchanged suffix. Structural
+-- edits shift later line numbers, including pending highlighter results.
+function LineWrapping.update_breaks(view, old_line1, old_line2, net_lines, edit_col)
+  local settings = view.wrapped_settings
+  if not settings or not view.wrapped_lines or not view.wrapped_line_to_idx
+    or not view.wrapped_line_offsets then
+    LineWrapping.update_docview_breaks(view)
     return
   end
-
-  clear_pending_resize(docview)
-
-  local old_rows = docview.wrapped_lines
-  local old_offsets = docview.wrapped_line_offsets
-  local total_rows = #old_rows / 2
-  local old_idx1 = docview.wrapped_line_to_idx[old_line1] or (total_rows + 1)
-  local old_idx2 = (docview.wrapped_line_to_idx[old_line2 + 1] or (total_rows + 1)) - 1
-  local old_row_start = (old_idx1 - 1) * 2 + 1
-  local old_row_stop = old_idx2 * 2
-
-  local new_line1 = old_line1
-  local new_line2 = math.min(old_line2 + net_lines, #docview.doc.lines)
-  local inserted_rows = {}
-  local inserted_offsets = {}
-  if new_line1 <= new_line2 then
-    for line = new_line1, new_line2 do
-      local rows, begin_width = compute_line_rows(docview, line, docview.wrapped_settings.width)
-      inserted_offsets[#inserted_offsets + 1] = begin_width
-      for i = 1, #rows do
-        inserted_rows[#inserted_rows + 1] = rows[i]
+  clear_pending_resize(view)
+  if net_lines ~= 0 then
+    for _, key in ipairs { "layouts", "pending" } do
+      local shifted = {}
+      for line, value in pairs(settings[key]) do
+        if line < old_line1 then shifted[line] = value
+        elseif line > old_line2 then shifted[line + net_lines] = value end
       end
+      settings[key] = shifted
     end
+    edit_col = nil
   end
 
-  local wrapped_lines = {}
-  for i = 1, old_row_start - 1 do
-    wrapped_lines[#wrapped_lines + 1] = old_rows[i]
+  local rows, offsets = {}, {}
+  for line = old_line1, math.min(old_line2 + net_lines, #view.doc.lines) do
+    offsets[#offsets + 1] = append_line_rows(view, line, rows, edit_col)
   end
-  for i = 1, #inserted_rows do
-    wrapped_lines[#wrapped_lines + 1] = inserted_rows[i]
+  local current = view.wrapped_lines
+  local indices = view.wrapped_line_to_idx
+  local first = indices[old_line1] or (#current / 2 + 1)
+  local after = indices[old_line2 + 1] or (#current / 2 + 1)
+  local pos, removed = first * 2 - 1, (after - first) * 2
+  common.splice(current, pos, removed, rows)
+  common.splice(view.wrapped_line_offsets, old_line1, old_line2 - old_line1 + 1, offsets)
+  if net_lines ~= 0 then
+    for i = pos + #rows, #current, 2 do current[i] = current[i] + net_lines end
   end
-  for i = old_row_stop + 1, #old_rows, 2 do
-    wrapped_lines[#wrapped_lines + 1] = old_rows[i] + net_lines
-    wrapped_lines[#wrapped_lines + 1] = old_rows[i + 1]
-  end
-
-  local wrapped_line_offsets = {}
-  for line = 1, old_line1 - 1 do
-    wrapped_line_offsets[#wrapped_line_offsets + 1] = old_offsets[line]
-  end
-  for i = 1, #inserted_offsets do
-    wrapped_line_offsets[#wrapped_line_offsets + 1] = inserted_offsets[i]
-  end
-  for line = old_line2 + 1, #old_offsets do
-    wrapped_line_offsets[#wrapped_line_offsets + 1] = old_offsets[line]
-  end
-
-  docview.wrapped_lines = wrapped_lines
-  docview.wrapped_line_offsets = wrapped_line_offsets
-  rebuild_line_to_idx(docview)
-  docview:invalidate_visual_lines(old_line1)
+  if net_lines ~= 0 or removed ~= #rows then rebuild_line_to_idx(view) end
+  view:invalidate_visual_lines(old_line1)
 end
 
 ---Resolve a custom width or fit automatic wrapping to the viewport and column limit.
@@ -370,6 +406,20 @@ function LineWrapping.update_docview_breaks(docview)
     docview.scroll.to.x = 0
     LineWrapping.reconstruct_breaks(docview, docview:get_font(), width)
     return
+  end
+
+  -- Only a change in fonts can invalidate a provisional single-font layout.
+  local settings = docview.wrapped_settings
+  for line in pairs(settings.pending) do
+    local result = docview.doc.highlighter.lines[line]
+    if result and not result.resume then
+      settings.pending[line] = nil
+      local text = docview.doc:get_utf8_line(line)
+      local _, tab = docview.doc:get_indent_info()
+      if not settings.layouts[line] or measure_line(docview.doc, line, text, settings.font, width, tab) then
+        LineWrapping.update_breaks(docview, line, line, 0)
+      end
+    end
   end
 
   if width ~= docview.wrapped_settings.width then
@@ -434,28 +484,27 @@ local function get_total_wrapped_lines(docview)
 end
 
 -- If line end, gives the end of an index line, rather than the first character of the next line.
-local function get_line_idx_col_count(docview, line, col, line_end, ndoc)
+local function get_line_idx_col_count(docview, line, col, line_end)
   local doc = docview.doc
   if not docview.wrapped_settings then return common.clamp(line, 1, #doc.lines), col, 1, 1 end
   if line > #doc.lines then return get_line_idx_col_count(docview, #doc.lines, #doc.lines[#doc.lines] + 1) end
   line = math.max(line, 1)
-  local idx = docview.wrapped_line_to_idx[line] or 1
-  local ncol, scol = 1, 1
-  if col then
-    local i = idx + 1
-    while line == docview.wrapped_lines[(i - 1) * 2 + 1] and col >= docview.wrapped_lines[(i - 1) * 2 + 2] do
-      local nscol = docview.wrapped_lines[(i - 1) * 2 + 2]
-      if line_end and col == nscol then
-        break
-      end
-      scol = nscol
-      i = i + 1
-      idx = idx + 1
+  local first = docview.wrapped_line_to_idx[line] or 1
+  local after = docview.wrapped_line_to_idx[line + 1] or (get_total_wrapped_lines(docview) + 1)
+  if not col then return first, 1, after - first, 1 end
+  -- A single logical line can contain thousands of visual rows.
+  local low, high = first, after - 1
+  while low < high do
+    local mid = math.ceil((low + high) / 2)
+    local start = docview.wrapped_lines[mid * 2]
+    if start > col or (line_end and col == start) then
+      high = mid - 1
+    else
+      low = mid
     end
-    ncol = (col - scol) + 1
   end
-  local count = (docview.wrapped_line_to_idx[line + 1] or (get_total_wrapped_lines(docview) + 1)) - (docview.wrapped_line_to_idx[line] or get_total_wrapped_lines(docview))
-  return idx, ncol, count, scol
+  local start = docview.wrapped_lines[low * 2] or 1
+  return low, col - start + 1, after - first, start
 end
 
 local get_line_col_from_index_and_x
@@ -506,23 +555,21 @@ function get_line_col_from_index_and_x(docview, idx, x)
     local _, previous_col = translate.previous_char(doc, line, next_col)
     row_end_col = previous_col
   end
-  local xoffset, i = (col ~= 1 and docview.wrapped_line_offsets[line] or 0), 1
+  local xoffset, i = (col ~= 1 and docview.wrapped_line_offsets[line] or 0), col
   if x < xoffset then return line, col end
   local default_font = docview:get_font()
   local _, indent_size = doc:get_indent_info()
   default_font:set_tab_size(indent_size)
-  for _, type, text in doc.highlighter:each_token(line) do
+  for _, type, text in doc.highlighter:each_token(line, col) do
     local font = get_font(default_font, type, indent_size)
     for char in common.utf8_graphemes(text) do
-      if i >= col then
-        if i > row_end_col then return line, row_end_col end
-        local w = get_width(font, char, xoffset)
-        if xoffset + w >= x then
-          local hit_col = x <= xoffset + w / 2 and i or i + #char
-          return line, math.min(hit_col, row_end_col)
-        end
-        xoffset = xoffset + w
+      if i > row_end_col then return line, row_end_col end
+      local w = get_width(font, char, xoffset)
+      if xoffset + w >= x then
+        local hit_col = x <= xoffset + w / 2 and i or i + #char
+        return line, math.min(hit_col, row_end_col)
       end
+      xoffset = xoffset + w
       i = i + #char
     end
   end
@@ -551,7 +598,7 @@ function Doc:raw_insert(line, col, text, undo_stack, time)
     for i,docview in ipairs(open_files[self]) do
       if docview.wrapped_settings then
         local lines = #self.lines - old_lines
-        LineWrapping.update_breaks(docview, line, line, lines)
+        LineWrapping.update_breaks(docview, line, line, lines, col)
       end
     end
   end
@@ -565,7 +612,7 @@ function Doc:raw_remove(line1, col1, line2, col2, undo_stack, time)
     for i,docview in ipairs(open_files[self]) do
       if docview.wrapped_settings then
         local lines = #self.lines - old_lines
-        LineWrapping.update_breaks(docview, line1, line2, lines)
+        LineWrapping.update_breaks(docview, line1, line2, lines, col1)
       end
     end
   end
@@ -677,27 +724,17 @@ function DocView:get_col_x_offset(line, col, line_end)
   if col <= #self.doc:get_utf8_line(line) then
     col = self.doc:get_grapheme_bounds(line, col)
   end
-  local idx, ncol, count, scol = get_line_idx_col_count(self, line, col, line_end)
-  local xoffset, i = (scol ~= 1 and self.wrapped_line_offsets[line] or 0), 1
+  local _, _, _, scol = get_line_idx_col_count(self, line, col, line_end)
+  local xoffset, i = (scol ~= 1 and self.wrapped_line_offsets[line] or 0), scol
   local default_font = self:get_font()
   local _, indent_size = self.doc:get_indent_info()
   default_font:set_tab_size(indent_size)
-  for _, type, text in self.doc.highlighter:each_token(line) do
-    if i + #text >= scol then
-      if i < scol then
-        text = text:sub(scol - i + 1)
-        i = scol
-      end
-      local font = get_font(default_font, type, indent_size)
-      for char in common.utf8_graphemes(text) do
-        if i >= col then
-          return xoffset
-        end
-        xoffset = xoffset + get_width(font, char, xoffset)
-        i = i + #char
-      end
-    else
-     i = i + #text
+  for _, type, text in self.doc.highlighter:each_token(line, scol) do
+    local font = get_font(default_font, type, indent_size)
+    for char in common.utf8_graphemes(text) do
+      if i >= col then return xoffset end
+      xoffset = xoffset + get_width(font, char, xoffset)
+      i = i + #char
     end
   end
   return xoffset
@@ -725,17 +762,30 @@ local function is_search_selected(selections, col)
   return false
 end
 
+-- Use the actual drawing origin, including fold/diff offsets and sticky
+-- headers. Keep an extra row at either edge for partially visible glyphs.
+local function visible_rows(view, y, lh, idx, count)
+  local top = view.position.y - y
+  return idx + math.max(0, math.floor(top / lh) - 1),
+    idx + math.min(count - 1, math.ceil((top + view.size.y) / lh))
+end
+
 function DocView:draw_line_text(line, x, y)
   if not self.wrapped_settings then return old_draw_line_text(self, line, x, y) end
   local default_font = self:get_font()
   local tx, ty, begin_width = x, y + self:get_line_text_y_offset(), self.wrapped_line_offsets[line]
   local lh = self:get_line_height()
-  local idx, _, count = get_line_idx_col_count(self, line)
-  local total_offset = 1
+  local first, _, count = get_line_idx_col_count(self, line)
+  local idx, last = visible_rows(self, y, lh, first, count)
+  if idx > last then return lh * count end
+  local total_offset = self.wrapped_lines[idx * 2]
+  if idx > first then
+    tx, ty = x + begin_width, ty + (idx - first) * lh
+  end
   local _, indent_size = self.doc:get_indent_info()
   local search_selections = get_search_selections(self, line)
   default_font:set_tab_size(indent_size)
-  for _, type, text in self.doc.highlighter:each_token(line) do
+  for _, type, text in self.doc.highlighter:each_token(line, total_offset) do
     local color = style.syntax[type] or style.syntax["normal"]
     local font = get_font(default_font, type, indent_size)
     if text:sub(-1) == "\n" then text = text:sub(1, -2) end
@@ -771,6 +821,7 @@ function DocView:draw_line_text(line, x, y)
       if total_offset ~= next_line_start_col or max_length == 0 then break end
       token_offset = token_offset + #rendered_text
       idx = idx + 1
+      if idx > last then return lh * count end
       tx, ty = x + begin_width, ty + lh
     end
   end
@@ -782,6 +833,7 @@ function DocView:draw_line_body(line, x, y)
   if not self.wrapped_settings then return old_draw_line_body(self, line, x, y) end
   local lh = self:get_line_height()
   local idx0, _, count = get_line_idx_col_count(self, line)
+  local first, last = visible_rows(self, y, lh, idx0, count)
   for lidx, line1, col1, line2, col2 in self:get_draw_selections(true) do
     if line >= line1 and line <= line2 then
       local selection_color = style.selection
@@ -793,7 +845,7 @@ function DocView:draw_line_body(line, x, y)
       if col1 ~= col2 then
         local idx1 = get_line_idx_col_count(self, line, col1)
         local idx2 = get_line_idx_col_count(self, line, col2, true)
-        for i = idx1, idx2 do
+        for i = math.max(first, idx1), math.min(last, idx2) do
           local row_line, row_col = get_idx_line_col(self, i)
           if row_line ~= line then goto continue end
 
@@ -823,8 +875,8 @@ function DocView:draw_line_body(line, x, y)
     end
   end
   if draw_highlight then
-    for i=1,count do
-      self:draw_line_highlight(x + self.scroll.x, y + lh * (i - 1))
+    for i = first, last do
+      self:draw_line_highlight(x + self.scroll.x, y + lh * (i - idx0))
     end
   end
   -- draw line's text

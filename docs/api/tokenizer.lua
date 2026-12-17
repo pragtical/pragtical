@@ -20,6 +20,7 @@ local tokenizer = {}
 
 ---Per-pattern native tokenizer compilation and runtime counters.
 ---@class tokenizer.pattern_stats
+---@field jit boolean Whether the opener or closer has generated native code on first use.
 ---@field fast_kind integer Native fast-path kind used by the opener pattern.
 ---@field close_fast_kind integer Native fast-path kind used by the closer pattern.
 ---@field unknown_starter boolean True when the opener pattern has unknown start bytes.

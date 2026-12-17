@@ -1,0 +1,5 @@
+[wrap-git]
+url = https://github.com/zherczeg/sljit.git
+revision = bd32d55e40200a865bb5c6892d1f192a60bcff50
+depth = 1
+patch_directory = sljit

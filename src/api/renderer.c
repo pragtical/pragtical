@@ -196,6 +196,12 @@ static int f_font_gc(lua_State *L) {
   return 0;
 }
 
+static int f_font_has_ligatures(lua_State *L) {
+  RenFont* fonts[FONT_FALLBACK_MAX]; api_get_fonts(L, fonts, 1);
+  lua_pushboolean(L, ren_font_group_has_ligatures(fonts));
+  return 1;
+}
+
 static int f_font_get_width(lua_State *L) {
   RenFont* fonts[FONT_FALLBACK_MAX]; api_get_fonts(L, fonts, 1);
   size_t len;
@@ -635,6 +641,7 @@ static const luaL_Reg fontLib[] = {
   { "copy",               f_font_copy               },
   { "group",              f_font_group              },
   { "set_tab_size",       f_font_set_tab_size       },
+  { "has_ligatures",      f_font_has_ligatures      },
   { "get_width",          f_font_get_width          },
   { "get_height",         f_font_get_height         },
   { "get_size",           f_font_get_size           },
