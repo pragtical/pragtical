@@ -760,6 +760,36 @@ test.describe("widget rendering", function()
     style.padding = { x = context.style.padding.x * ratio, y = context.style.padding.y * ratio }
   end
 
+  test.it("clips partially visible TreeList rows to the tree viewport", function(context)
+    local root = root_widget(context)
+    root.background_color = { 30, 40, 50, 255 }
+    local tree = TreeList(root)
+    tree.border.width = 0
+    tree:set_position(80, 80)
+    local height = math.floor(tree:get_item_height())
+    tree:set_size(200, height)
+    tree:add_item({ name = "first", label = "First" })
+    tree:add_item({ name = "second", label = "Second" })
+    -- Use solid rows so the edge checks are independent of font metrics.
+    function tree:draw_item(_, _, _, x, y, w, h)
+      renderer.draw_rect(x, y, w, h, { 200, 100, 50, 255 })
+      return x + w
+    end
+    root:update()
+    tree.scroll.y = style.padding.y + height / 2
+    core.clip_rect_stack = { { 0, 0, 640, 480 } }
+    draw(root)
+    local strip = renderer.to_canvas(
+      core.window, tree.position.x + 10, tree.position.y - 1, 1, height + 2
+    )
+    local function pixel(y) return { strip:get_pixels(0, y, 1, 1):byte(1, 3) } end
+    test.same(pixel(0), { 30, 40, 50 })
+    test.same(pixel(1), { 200, 100, 50 })
+    test.same(pixel(height), { 200, 100, 50 })
+    test.same(pixel(height + 1), { 30, 40, 50 })
+    test.equal(#core.clip_rect_stack, 1)
+  end)
+
   for _, factor in ipairs { 1, 1.25, 1.5, 1.75, 2, 3 } do
     test.it("draws complete borders within their bounds at scale " .. factor, function(context)
       set_scale(context, factor)
