@@ -481,6 +481,28 @@ test.describe("docview", function()
     test.equal(view:get_col_x_offset(1, 900), expected)
   end)
 
+  test.test("long-line offsets survive edits near tabs and combining characters", function()
+    local view = make_view((("x"):rep(511) .. "é\té"):rep(12) .. "\n")
+    local doc, font = view.doc, view:get_font()
+    local function check()
+      local line = doc.lines[1]
+      for _, col in ipairs { #line, 512, 1034, #line - 2 } do
+        local start = doc:get_grapheme_bounds(1, col)
+        local expected = font:get_width(line:sub(1, start - 1), { tab_offset = 0 })
+        test.near(view:get_col_x_offset(1, col), expected)
+      end
+    end
+    check()
+    doc:insert(1, 1035, "\t")
+    check()
+    doc:remove(1, 300, 1, 450)
+    doc.highlighter:update_notify(1, 0)
+    check()
+    doc:undo()
+    check()
+    doc:on_close()
+  end)
+
   test.test("get_x_offset_col keeps long-line scan behavior", function()
     local line = string.rep("abc def ", 100)
     local view = make_view(line)

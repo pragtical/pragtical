@@ -205,11 +205,13 @@ function Results:find(text, doc)
   end
 
   local pattern
+  local query = text
   local find = string.find
   if regexcheck:is_toggled() then
     pattern = regex.compile(text, no_case and "i" or "")
     if not pattern then return self:clear() end
   elseif not plain and not doc.binary then
+    query = search.compile_pattern(text)
     find = string.ufind_offsets
   end
 
@@ -238,7 +240,7 @@ function Results:find(text, doc)
             -- Count the same full match as search.find, excluding captures.
             first, last = pattern:find(line, start)
           else
-            first, last = find(line, text, start, plain)
+            first, last = find(line, query, start, plain)
           end
           if not first or last < first then break end
           if not whole or search.is_whole_match(line, first, last, doc.binary) then

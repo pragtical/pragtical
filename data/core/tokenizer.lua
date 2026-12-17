@@ -12,6 +12,7 @@ local tokenizer = {}
 
 local bad_patterns = {}
 local ordinary_pattern_cache = setmetatable({}, { __mode = "k" })
+local compiled_patterns = setmetatable({}, { __mode = "k" })
 local disabled_opening_pattern = { disabled = true }
 
 -- Preserve array indices for the byte-string state. A disabled placeholder
@@ -218,7 +219,20 @@ local function find_text(text, p, offset, at_start, close)
     end
   end
 
-  if p.regex and type(p.regex) ~= "table" then
+  local anchored = at_start or p.whole_line[p_idx]
+  if p.pattern then
+    -- Openers and closers can each be searched or anchored at a position.
+    local cache = compiled_patterns[p]
+    if not cache then
+      cache = {}
+      compiled_patterns[p] = cache
+    end
+    local slot = anchored and p_idx + 2 or p_idx
+    if not cache[slot] then
+      cache[slot] = string.ucompile(anchored and "^" .. code or code)
+    end
+    code = cache[slot]
+  elseif type(p.regex) ~= "table" then
     p._regex = p._regex or regex.compile(p.regex)
     code = p._regex
   end
@@ -231,8 +245,8 @@ local function find_text(text, p, offset, at_start, close)
     end
     -- ucharpos returns nil past the last character; regex.find would restart
     -- at the beginning instead of testing the end-of-line position.
-    res = p.pattern and { text:ufind((at_start or p.whole_line[p_idx]) and "^" .. code or code, next) }
-      or { regex.find(code, text, text:ucharpos(next) or (#text + 1), (at_start or p.whole_line[p_idx]) and regex.ANCHORED or 0) }
+    res = p.pattern and { text:ufind(code, next) }
+      or { regex.find(code, text, text:ucharpos(next) or (#text + 1), anchored and regex.ANCHORED or 0) }
     if p.regex and #res > 0 then
       local char_pos_1 = res[1] > next and string.ulen(text:sub(1, res[1]), nil, nil, true) or next
       local char_pos_2 = string.ulen(text:sub(1, res[2]), nil, nil, true)
@@ -455,8 +469,6 @@ local lua_tokenizer = {
 }
 
 local native_cache_field = "_tokenizer_native_cache"
-local native_text_arena_field = "_tokenizer_native_text_arena"
-local native_token_arena_field = "_tokenizer_native_token_arena"
 
 local function clear_native_cache_from_syntax(syn, visited)
   if type(syn) ~= "table" or visited[syn] then return end
@@ -489,8 +501,7 @@ function tokenizer.set_use_native(enabled)
 
   active_tokenizer = lua_tokenizer
   using_native = false
-  tokenizer[native_text_arena_field] = nil
-  tokenizer[native_token_arena_field] = nil
+  tokenizer._tokenizer_native_arena = nil
   return false
 end
 
@@ -511,6 +522,7 @@ end
 ---@param root_syntax? core.syntax.syntax Optional syntax table to clear before clearing the global syntax registries.
 function tokenizer.clear_native_cache(root_syntax)
   ordinary_pattern_cache = setmetatable({}, { __mode = "k" })
+  compiled_patterns = setmetatable({}, { __mode = "k" })
   local visited = {}
   clear_native_cache_from_syntax(root_syntax, visited)
   clear_native_cache_from_syntax(syntax.plain_text_syntax, visited)

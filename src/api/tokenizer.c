@@ -17,32 +17,41 @@
 #define API_TYPE_TOKENIZER_ARENA "TokenizerArena"
 #define API_TYPE_TOKENIZER_RESUME "TokenizerResume"
 #define TOKENIZER_SYNTAX_CACHE_FIELD "_tokenizer_native_cache"
-#define TOKENIZER_TEXT_ARENA_FIELD "_tokenizer_native_text_arena"
-#define TOKENIZER_TOKEN_ARENA_FIELD "_tokenizer_native_token_arena"
+#define TOKENIZER_ARENA_FIELD "_tokenizer_native_arena"
 
 static char tokenizer_syntax_map_key;
 static char tokenizer_syntax_get_key;
-static char tokenizer_text_arena_key;
-static char tokenizer_token_arena_key;
+static char tokenizer_arena_key;
 
 typedef struct {
   char *data;
   size_t len;
 } TokenizerString;
 
+/* Keep each imported type alive for the lifetime of the syntax. Reusing
+ * the Lua string avoids re-interning its name for every output token. */
+typedef struct {
+  const char *name;
+  int ref;
+} TokenizerType;
+
+static const TokenizerType normal_type = { "normal", LUA_NOREF };
+static const TokenizerType incomplete_type = { "incomplete", LUA_NOREF };
+
 typedef struct {
   size_t count;
-  TokenizerString *items;
+  TokenizerType *items;
 } TokenizerTypeList;
 
 typedef struct {
   TokenizerString key;
-  TokenizerString value;
+  TokenizerType value;
 } TokenizerSymbol;
 
 typedef struct {
   size_t count;
   TokenizerSymbol *items;
+  uint64_t lengths[256];
 } TokenizerSymbolTable;
 
 typedef struct {
@@ -56,12 +65,7 @@ typedef enum {
   TOKENIZER_FAST_NONE,
   TOKENIZER_FAST_LITERAL,
   TOKENIZER_FAST_LINE_COMMENT,
-  TOKENIZER_FAST_CHAR_SET_ONE,
-  TOKENIZER_FAST_IDENTIFIER,
-  TOKENIZER_FAST_FUNCTION_IDENTIFIER,
-  TOKENIZER_FAST_FUNCTION_IDENTIFIER_CAPTURE,
-  TOKENIZER_FAST_WHITESPACE,
-  TOKENIZER_FAST_ASCII_PATTERN
+  TOKENIZER_FAST_COMPILED
 } TokenizerFastKind;
 
 struct TokenizerSyntax;
@@ -79,7 +83,9 @@ typedef struct {
   const uint8_t *regex_starters;
   TokenizerStarterSet starters[2];
   TokenizerFastKind fast_kind[2];
-  utf8_ascii_atom *ascii_pattern;
+  utf8_pattern *compiled[2];
+  utf8_jit_fn ascii_matcher;
+  size_t captures;
   TokenizerString fast_literal[2];
   TokenizerString code[2];
   TokenizerString anchored_code[2];
@@ -88,7 +94,7 @@ typedef struct {
   TokenizerTypeList types;
   struct TokenizerSyntax *subsyntax;
   uint64_t fallback_match_calls;
-  uint64_t skipped_by_starter;
+  uint64_t attempted, accepted;
 } TokenizerPattern;
 
 typedef struct TokenizerSyntax {
@@ -102,7 +108,11 @@ typedef struct TokenizerSyntax {
   TokenizerSymbolTable symbols;
   size_t compiled_patterns;
   size_t fallback_patterns;
-  uint64_t skipped_by_starter;
+  /* Rule indices in declaration order for each ASCII byte, all non-ASCII
+   * characters (128), and end of line (129). */
+  size_t offsets[131];
+  unsigned *candidates;
+  uint64_t starts;
   uint64_t normal_run_skips;
 } TokenizerSyntax;
 
@@ -128,6 +138,7 @@ typedef struct {
   unsigned char *data;
   size_t len;
   size_t cap;
+  unsigned char local[8];
 } TokenizerState;
 
 typedef struct {
@@ -141,17 +152,24 @@ typedef struct {
   lua_Integer *values;
   int count;
   int cap;
+  lua_Integer local[8];
 } TokenizerFindResults;
 
 typedef struct {
-  const char *type;
+  TokenizerType type;
   lua_Integer start;
   lua_Integer end;
   bool is_space;
 } TokenizerTokenSpan;
 
 typedef struct {
+  lua_State *L;
   Arena *arena;
+} TokenizerScratch;
+
+typedef struct {
+  TokenizerScratch *scratch;
+  TokenizerTokenSpan local[16];
   TokenizerTokenSpan *items;
   size_t count;
   size_t cap;
@@ -169,13 +187,13 @@ typedef struct {
 } TokenizerResume;
 
 static bool tokenizer_text_is_space(const char *text, size_t len);
-static const char *tokenizer_symbol_or_type(
+static TokenizerType tokenizer_symbol_or_type(
   const TokenizerSyntax *syntax,
-  const char *default_type,
+  TokenizerType default_type,
   const char *text,
   size_t len
 );
-static const char *tokenizer_pattern_type(const TokenizerPattern *pattern, int idx);
+static TokenizerType tokenizer_pattern_type(const TokenizerPattern *pattern, int idx);
 
 static TokenizerString tokenizer_string_dup(const char *data, size_t len) {
   TokenizerString out = {NULL, 0};
@@ -228,29 +246,29 @@ static int tokenizer_string_compare(
   return 0;
 }
 
-static void tokenizer_types_free(TokenizerTypeList *self) {
+static void tokenizer_types_free(lua_State *L, TokenizerTypeList *self) {
   for (size_t i = 0; i < self->count; i++) {
-    tokenizer_string_free(&self->items[i]);
+    luaL_unref(L, LUA_REGISTRYINDEX, self->items[i].ref);
   }
   free(self->items);
   self->items = NULL;
   self->count = 0;
 }
 
-static void tokenizer_symbols_free(TokenizerSymbolTable *self) {
+static void tokenizer_symbols_free(lua_State *L, TokenizerSymbolTable *self) {
   for (size_t i = 0; i < self->count; i++) {
     tokenizer_string_free(&self->items[i].key);
-    tokenizer_string_free(&self->items[i].value);
+    luaL_unref(L, LUA_REGISTRYINDEX, self->items[i].value.ref);
   }
   free(self->items);
   self->items = NULL;
   self->count = 0;
 }
 
-static void tokenizer_pattern_free(TokenizerPattern *self) {
-  free(self->ascii_pattern);
-  self->ascii_pattern = NULL;
+static void tokenizer_pattern_free(lua_State *L, TokenizerPattern *self) {
   for (int i = 0; i < 2; i++) {
+    Lutf8_free_pattern(self->compiled[i]);
+    self->compiled[i] = NULL;
     tokenizer_string_free(&self->code[i]);
     tokenizer_string_free(&self->anchored_code[i]);
     tokenizer_string_free(&self->fast_literal[i]);
@@ -261,19 +279,21 @@ static void tokenizer_pattern_free(TokenizerPattern *self) {
   }
   tokenizer_string_free(&self->escape);
   tokenizer_string_free(&self->display_pattern);
-  tokenizer_types_free(&self->types);
+  tokenizer_types_free(L, &self->types);
   self->subsyntax = NULL;
 }
 
-static void tokenizer_syntax_free(TokenizerSyntax *self) {
+static void tokenizer_syntax_free(lua_State *L, TokenizerSyntax *self) {
   tokenizer_string_free(&self->name);
   for (size_t i = 0; i < self->pattern_count; i++) {
-    tokenizer_pattern_free(&self->patterns[i]);
+    tokenizer_pattern_free(L, &self->patterns[i]);
   }
+  free(self->candidates);
+  self->candidates = NULL;
   free(self->patterns);
   self->patterns = NULL;
   self->pattern_count = 0;
-  tokenizer_symbols_free(&self->symbols);
+  tokenizer_symbols_free(L, &self->symbols);
   self->importing = false;
   self->imported = false;
 }
@@ -281,7 +301,7 @@ static void tokenizer_syntax_free(TokenizerSyntax *self) {
 static int tokenizer_syntax_gc(lua_State *L) {
   TokenizerSyntaxUserdata *ud =
     (TokenizerSyntaxUserdata *) luaL_checkudata(L, 1, API_TYPE_TOKENIZER_SYNTAX);
-  tokenizer_syntax_free(&ud->syntax);
+  tokenizer_syntax_free(L, &ud->syntax);
   return 0;
 }
 
@@ -318,9 +338,18 @@ static void tokenizer_text_uninit(TokenizerText *self) {
   self->is_ascii = false;
 }
 
+static Arena *tokenizer_runtime_arena(lua_State *L);
+
+/* Short ASCII lines need no heap storage or Lua registry lookups for
+ * scratch space. Share one arena for UTF-8 offsets and longer token lists. */
+static void *tokenizer_alloc(TokenizerScratch *scratch, size_t size) {
+  if (!scratch->arena) scratch->arena = tokenizer_runtime_arena(scratch->L);
+  return arena_alloc(scratch->arena, size);
+}
+
 static bool tokenizer_text_init(
   TokenizerText *self,
-  Arena *arena,
+  TokenizerScratch *scratch,
   const char *text,
   size_t byte_len
 ) {
@@ -328,26 +357,16 @@ static bool tokenizer_text_init(
   self->byte_len = byte_len;
   self->char_offsets = NULL;
   self->char_len = 0;
-  self->is_ascii = true;
-
-  size_t byte_pos = 1;
-  while (byte_pos <= byte_len) {
-    if (((unsigned char) text[byte_pos - 1]) & 0x80) {
-      self->is_ascii = false;
-      break;
-    }
-    byte_pos++;
-  }
-
+  self->is_ascii = Lutf8_is_ascii(text, byte_len);
   self->utf8_valid = self->is_ascii || Lutf8_isvalid(text, byte_len);
   if (self->is_ascii) {
     self->char_len = byte_len;
     return true;
   }
 
-  self->char_offsets = (size_t *) arena_alloc(arena, sizeof(size_t) * (byte_len + 2));
+  self->char_offsets = (size_t *) tokenizer_alloc(scratch, sizeof(size_t) * (byte_len + 2));
   if (!self->char_offsets) return false;
-  byte_pos = 1;
+  size_t byte_pos = 1;
   while (byte_pos <= byte_len) {
     self->char_offsets[++self->char_len] = byte_pos;
     byte_pos += utf8_char_size((unsigned char) text[byte_pos - 1]);
@@ -363,48 +382,31 @@ static size_t tokenizer_text_byte_at(const TokenizerText *self, lua_Integer char
   return self->char_offsets[char_index];
 }
 
-static size_t tokenizer_text_char_from_byte(const TokenizerText *self, size_t byte_pos) {
-  if (self->char_len == 0) return 0;
+/* Return the first character boundary at or after byte_pos. Most matches
+ * span only ASCII even on UTF-8 lines. Check the equivalent character
+ * offset from the search start before falling back to a binary search. */
+static size_t tokenizer_text_char_from_boundary(
+  const TokenizerText *self, size_t byte_pos, size_t start
+) {
   if (byte_pos <= 1) return 1;
-  if (byte_pos > self->byte_len) return self->char_len;
+  if (byte_pos > self->byte_len) return self->char_len + 1;
   if (self->is_ascii) return byte_pos;
 
-  size_t lo = 1;
-  size_t hi = self->char_len;
-  size_t ans = 1;
-  while (lo <= hi) {
-    size_t mid = lo + (hi - lo) / 2;
-    if (self->char_offsets[mid] <= byte_pos) {
-      ans = mid;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
+  size_t lo = 1, hi = self->char_len + 1;
+  if (start >= 1 && start < hi && self->char_offsets[start] <= byte_pos) {
+    lo = start;
+    size_t guess = start + (byte_pos - self->char_offsets[start]);
+    if (guess < hi) {
+      if (self->char_offsets[guess] == byte_pos) return guess;
+      hi = guess;
     }
   }
-  return ans;
-}
-
-static size_t tokenizer_text_char_from_boundary(const TokenizerText *self, size_t byte_pos) {
-  if (self->is_ascii) {
-    if (byte_pos <= 1) return 1;
-    if (byte_pos > self->byte_len + 1) return self->char_len + 1;
-    return byte_pos;
-  }
-  size_t lo = 1;
-  size_t hi = self->char_len + 1;
-  size_t ans = self->char_len + 1;
-  while (lo <= hi) {
+  while (lo < hi) {
     size_t mid = lo + (hi - lo) / 2;
-    size_t offset = mid <= self->char_len ? self->char_offsets[mid] : self->byte_len + 1;
-    if (offset >= byte_pos) {
-      ans = mid;
-      if (mid == 0) break;
-      hi = mid - 1;
-    } else {
-      lo = mid + 1;
-    }
+    if (self->char_offsets[mid] < byte_pos) lo = mid + 1;
+    else hi = mid;
   }
-  return ans;
+  return lo;
 }
 
 static void tokenizer_text_slice(
@@ -440,7 +442,7 @@ static size_t tokenizer_text_count_chars(const char *text, size_t byte_len) {
 }
 
 static void tokenizer_state_uninit(TokenizerState *self) {
-  free(self->data);
+  if (self->data != self->local) free(self->data);
   self->data = NULL;
   self->len = 0;
   self->cap = 0;
@@ -448,8 +450,9 @@ static void tokenizer_state_uninit(TokenizerState *self) {
 
 static void tokenizer_state_reserve(TokenizerState *self, size_t cap) {
   if (cap <= self->cap) return;
-  unsigned char *data = (unsigned char *) realloc(self->data, cap);
+  unsigned char *data = realloc(self->data == self->local ? NULL : self->data, cap);
   if (!data) return;
+  if (self->data == self->local) memcpy(data, self->local, self->len);
   self->data = data;
   self->cap = cap;
 }
@@ -462,9 +465,9 @@ static void tokenizer_state_init_from_lua(
 ) {
   size_t len = 0;
   const char *state = NULL;
-  self->data = NULL;
+  self->data = self->local;
   self->len = 0;
-  self->cap = 0;
+  self->cap = sizeof(self->local);
 
   if (!lua_isnoneornil(L, idx) && !lua_isboolean(L, idx)) {
     state = luaL_checklstring(L, idx, &len);
@@ -506,7 +509,7 @@ static void tokenizer_cursor_init(TokenizerCursor *self) {
 }
 
 static void tokenizer_find_results_uninit(TokenizerFindResults *self) {
-  free(self->values);
+  if (self->values != self->local) free(self->values);
   self->values = NULL;
   self->count = 0;
   self->cap = 0;
@@ -517,10 +520,15 @@ static void tokenizer_find_results_reset(TokenizerFindResults *self) {
 }
 
 static bool tokenizer_find_results_push(TokenizerFindResults *self, lua_Integer value) {
-  if (self->count == self->cap) {
-    int next_cap = self->cap == 0 ? 8 : self->cap * 2;
-    lua_Integer *values = (lua_Integer *) realloc(self->values, sizeof(lua_Integer) * next_cap);
+  if (self->cap == 0) {
+    self->values = self->local;
+    self->cap = 8;
+  } else if (self->count == self->cap) {
+    int next_cap = self->cap * 2;
+    lua_Integer *values = realloc(self->values == self->local ? NULL : self->values,
+                                  sizeof(*values) * next_cap);
     if (!values) return false;
+    if (self->values == self->local) memcpy(values, self->local, self->count * sizeof(*values));
     self->values = values;
     self->cap = next_cap;
   }
@@ -536,16 +544,9 @@ static bool tokenizer_find_results_push_size(void *ctx, size_t value) {
   return tokenizer_find_results_push((TokenizerFindResults *) ctx, (lua_Integer) value);
 }
 
-static void tokenizer_token_buffer_init(TokenizerTokenBuffer *self, Arena *arena) {
-  self->arena = arena;
-  self->items = NULL;
-  self->count = 0;
-  self->cap = 0;
-}
-
 static bool tokenizer_token_buffer_reserve(TokenizerTokenBuffer *self, size_t cap) {
   if (cap <= self->cap) return true;
-  TokenizerTokenSpan *items = arena_alloc(self->arena, sizeof(TokenizerTokenSpan) * cap);
+  TokenizerTokenSpan *items = tokenizer_alloc(self->scratch, sizeof(TokenizerTokenSpan) * cap);
   if (!items) return false;
   if (self->items && self->count > 0) {
     memcpy(items, self->items, sizeof(TokenizerTokenSpan) * self->count);
@@ -557,14 +558,14 @@ static bool tokenizer_token_buffer_reserve(TokenizerTokenBuffer *self, size_t ca
 
 static bool tokenizer_token_buffer_append(
   TokenizerTokenBuffer *self,
-  const char *type,
+  TokenizerType type,
   lua_Integer start,
   lua_Integer end,
   bool is_space
 ) {
   if (start > end) return true;
   if (self->count == self->cap) {
-    size_t next_cap = self->cap == 0 ? 16 : self->cap * 2;
+    size_t next_cap = self->cap * 2;
     if (!tokenizer_token_buffer_reserve(self, next_cap)) return false;
   }
   self->items[self->count].type = type;
@@ -577,21 +578,22 @@ static bool tokenizer_token_buffer_append(
 
 static bool tokenizer_token_buffer_push_slice(
   TokenizerTokenBuffer *self,
-  const char *type,
+  TokenizerType type,
   lua_Integer start,
   lua_Integer end,
   size_t segment_len,
   bool is_space
 ) {
   if (start > end) return true;
-  if (!type) type = "normal";
+  if (!type.name) type = normal_type;
   if (segment_len == 0) return true;
 
   if (self->count > 0) {
     TokenizerTokenSpan *prev = &self->items[self->count - 1];
     if (
-      strcmp(prev->type, type) == 0 ||
-      (strcmp(type, "incomplete") != 0 && prev->is_space)
+      prev->type.name == type.name ||
+      (prev->type.name[0] == type.name[0] && strcmp(prev->type.name, type.name) == 0) ||
+      (prev->is_space && strcmp(type.name, "incomplete") != 0)
     ) {
       prev->type = type;
       prev->end = end;
@@ -606,15 +608,15 @@ static bool tokenizer_token_buffer_push_slice(
 static bool tokenizer_token_buffer_push(
   TokenizerTokenBuffer *self,
   const TokenizerText *text,
-  const char *type,
+  TokenizerType type,
   lua_Integer start,
   lua_Integer end
 ) {
   const char *segment = NULL;
   size_t segment_len = 0;
   tokenizer_text_slice(text, start, end, &segment, &segment_len);
-  bool is_space = strcmp(type ? type : "normal", "incomplete") != 0 &&
-    tokenizer_text_is_space(segment, segment_len);
+  bool is_space = tokenizer_text_is_space(segment, segment_len) &&
+    (!type.name || strcmp(type.name, "incomplete") != 0);
   return tokenizer_token_buffer_push_slice(self, type, start, end, segment_len, is_space);
 }
 
@@ -625,44 +627,29 @@ static void tokenizer_token_buffer_push_tokens(
   const TokenizerText *text,
   const TokenizerFindResults *results
 ) {
-  if (results->count > 2) {
-    lua_Integer current = results->values[0];
-    for (int segment_idx = 2; segment_idx <= results->count; segment_idx++) {
-      lua_Integer next = segment_idx < results->count
-        ? results->values[segment_idx]
-        : results->values[1] + 1;
-      lua_Integer finish = next - 1;
-      if (finish >= current) {
-        const char *segment = NULL;
-        size_t segment_len = 0;
-        tokenizer_text_slice(text, current, finish, &segment, &segment_len);
-        const char *type = tokenizer_pattern_type(pattern, segment_idx - 1);
-        type = tokenizer_symbol_or_type(syntax, type, segment, segment_len);
-        tokenizer_token_buffer_push_slice(
-          buffer,
-          type,
-          current,
-          finish,
-          segment_len,
-          tokenizer_text_is_space(segment, segment_len)
-        );
-      }
-      current = next;
+  if (results->count < 2) return;
+  lua_Integer current = results->values[0];
+  for (int segment_idx = 2; segment_idx <= results->count; segment_idx++) {
+    lua_Integer next = segment_idx < results->count
+      ? results->values[segment_idx]
+      : results->values[1] + 1;
+    lua_Integer finish = next - 1;
+    if (finish >= current) {
+      const char *segment = NULL;
+      size_t segment_len = 0;
+      tokenizer_text_slice(text, current, finish, &segment, &segment_len);
+      TokenizerType type = tokenizer_pattern_type(pattern, segment_idx - 1);
+      type = tokenizer_symbol_or_type(syntax, type, segment, segment_len);
+      tokenizer_token_buffer_push_slice(
+        buffer,
+        type,
+        current,
+        finish,
+        segment_len,
+        tokenizer_text_is_space(segment, segment_len)
+      );
     }
-  } else if (results->count >= 2) {
-    const char *segment = NULL;
-    size_t segment_len = 0;
-    tokenizer_text_slice(text, results->values[0], results->values[1], &segment, &segment_len);
-    const char *type = tokenizer_pattern_type(pattern, 1);
-    type = tokenizer_symbol_or_type(syntax, type, segment, segment_len);
-    tokenizer_token_buffer_push_slice(
-      buffer,
-      type,
-      results->values[0],
-      results->values[1],
-      segment_len,
-      tokenizer_text_is_space(segment, segment_len)
-    );
+    current = next;
   }
 }
 
@@ -676,15 +663,17 @@ static int tokenizer_token_buffer_to_lua(
   if (existing) lua_pushvalue(L, existing);
   else lua_createtable(L, (int) (buffer->count * 2), 0);
   int table_idx = lua_gettop(L);
-  size_t old_count = lua_rawlen(L, table_idx);
+  size_t old_count = existing ? lua_rawlen(L, table_idx) : 0;
   for (size_t i = 0; i < buffer->count; i++) {
     const TokenizerTokenSpan *span = &buffer->items[i];
     const char *segment = NULL;
     size_t segment_len = 0;
     tokenizer_text_slice(text, span->start, span->end, &segment, &segment_len);
-    lua_pushstring(L, span->type);
+    if (span->type.ref > 0) lua_rawgeti(L, LUA_REGISTRYINDEX, span->type.ref);
+    else lua_pushstring(L, span->type.name);
     lua_rawseti(L, table_idx, (int) (prefix + i * 2) + 1);
-    lua_pushlstring(L, segment, segment_len);
+    if (segment_len == text->byte_len) lua_pushvalue(L, 2);
+    else lua_pushlstring(L, segment, segment_len);
     lua_rawseti(L, table_idx, (int) (prefix + i * 2) + 2);
   }
   for (size_t i = prefix + buffer->count * 2 + 1; i <= old_count; i++) {
@@ -713,7 +702,7 @@ static void tokenizer_token_buffer_init_from_resume(
   lua_Integer cursor = 1;
   for (size_t idx = 1; idx + 1 <= count; idx += 2) {
     lua_rawgeti(L, res_idx, (int) idx);
-    const char *type = lua_tostring(L, -1);
+    TokenizerType type = { lua_tostring(L, -1), LUA_NOREF };
     lua_pop(L, 1);
     lua_rawgeti(L, res_idx, (int) idx + 1);
     size_t segment_len = 0;
@@ -813,11 +802,14 @@ static int tokenizer_symbol_compare_item(const void *left, const void *right) {
   return tokenizer_string_compare(a->key.data, a->key.len, b->key.data, b->key.len);
 }
 
-static const char *tokenizer_lookup_symbol(
+static const TokenizerType *tokenizer_lookup_symbol(
   const TokenizerSymbolTable *table,
   const char *text,
   size_t len
 ) {
+  /* Most tokens cannot be keywords. Reject them before binary search. */
+  if (!len || !(table->lengths[(unsigned char)*text] & (UINT64_C(1) << (len % 64))))
+    return NULL;
   size_t lo = 0;
   size_t hi = table->count;
   while (lo < hi) {
@@ -828,26 +820,26 @@ static const char *tokenizer_lookup_symbol(
       text,
       len
     );
-    if (cmp == 0) return table->items[mid].value.data;
+    if (cmp == 0) return &table->items[mid].value;
     if (cmp < 0) lo = mid + 1;
     else hi = mid;
   }
   return NULL;
 }
 
-static const char *tokenizer_symbol_or_type(
+static TokenizerType tokenizer_symbol_or_type(
   const TokenizerSyntax *syntax,
-  const char *default_type,
+  TokenizerType default_type,
   const char *text,
   size_t len
 ) {
-  const char *symbol = tokenizer_lookup_symbol(&syntax->symbols, text, len);
-  return symbol ? symbol : default_type;
+  const TokenizerType *symbol = tokenizer_lookup_symbol(&syntax->symbols, text, len);
+  return symbol ? *symbol : default_type;
 }
 
-static const char *tokenizer_pattern_type(const TokenizerPattern *pattern, int idx) {
-  if ((size_t) idx == 0 || (size_t) idx > pattern->types.count) return NULL;
-  return pattern->types.items[idx - 1].data;
+static TokenizerType tokenizer_pattern_type(const TokenizerPattern *pattern, int idx) {
+  if ((size_t) idx == 0 || (size_t) idx > pattern->types.count) return normal_type;
+  return pattern->types.items[idx - 1];
 }
 
 static void tokenizer_report_bad_pattern(
@@ -886,103 +878,55 @@ static void tokenizer_report_bad_pattern(
 
 static TokenizerSyntax *tokenizer_get_syntax_cache(lua_State *L, int syntax_idx);
 
+static TokenizerType tokenizer_import_type(lua_State *L) {
+  const char *name = lua_tostring(L, -1);
+  if (!name) return normal_type;
+  lua_pushvalue(L, -1);
+  return (TokenizerType) { name, luaL_ref(L, LUA_REGISTRYINDEX) };
+}
+
 static void tokenizer_import_types(lua_State *L, int pattern_idx, TokenizerPattern *pattern) {
   pattern_idx = lua_absindex(L, pattern_idx);
   lua_getfield(L, pattern_idx, "type");
   if (lua_istable(L, -1)) {
     size_t count = lua_rawlen(L, -1);
-    pattern->types.items = (TokenizerString *) calloc(count, sizeof(TokenizerString));
+    pattern->types.items = calloc(count, sizeof(TokenizerType));
     pattern->types.count = count;
     for (size_t i = 0; i < count; i++) {
       lua_rawgeti(L, -1, (int) i + 1);
-      pattern->types.items[i] = tokenizer_string_dup_lua(L, -1);
+      pattern->types.items[i] = tokenizer_import_type(L);
       lua_pop(L, 1);
     }
   } else if (lua_isstring(L, -1)) {
-    pattern->types.items = (TokenizerString *) calloc(1, sizeof(TokenizerString));
+    pattern->types.items = calloc(1, sizeof(TokenizerType));
     pattern->types.count = 1;
-    pattern->types.items[0] = tokenizer_string_dup_lua(L, -1);
+    pattern->types.items[0] = tokenizer_import_type(L);
   }
   lua_pop(L, 1);
 }
 
-static bool tokenizer_push_core_tokenizer(lua_State *L) {
-  lua_getglobal(L, "package");
-  if (!lua_istable(L, -1)) {
-    lua_pop(L, 1);
-    return false;
-  }
-  lua_getfield(L, -1, "loaded");
-  lua_remove(L, -2);
-  if (!lua_istable(L, -1)) {
-    lua_pop(L, 1);
-    return false;
-  }
+/* Text offsets and token spans live for exactly one call. Both can share
+ * the same chunked arena. Standalone native callers use the registry. */
+static Arena *tokenizer_runtime_arena(lua_State *L) {
+  lua_getfield(L, LUA_REGISTRYINDEX, "_LOADED");
   lua_getfield(L, -1, "core.tokenizer");
-  lua_remove(L, -2);
-  if (lua_istable(L, -1)) return true;
-  lua_pop(L, 1);
-  return false;
-}
-
-static TokenizerArenaUserdata *tokenizer_push_registry_arena(
-  lua_State *L,
-  const void *registry_key,
-  size_t initial_capacity
-) {
-  lua_pushlightuserdata(L, (void *) registry_key);
-  lua_rawget(L, LUA_REGISTRYINDEX);
-  if (luaL_testudata(L, -1, API_TYPE_TOKENIZER_ARENA)) {
-    return (TokenizerArenaUserdata *) lua_touserdata(L, -1);
-  }
-  lua_pop(L, 1);
-
-  TokenizerArenaUserdata *ud =
-    (TokenizerArenaUserdata *) lua_newuserdata(L, sizeof(TokenizerArenaUserdata));
-  memset(ud, 0, sizeof(*ud));
-  if (!arena_init(&ud->arena, initial_capacity)) {
+  bool module = lua_istable(L, -1);
+  if (module) lua_getfield(L, -1, TOKENIZER_ARENA_FIELD);
+  else lua_rawgetp(L, LUA_REGISTRYINDEX, &tokenizer_arena_key);
+  TokenizerArenaUserdata *ud = luaL_testudata(L, -1, API_TYPE_TOKENIZER_ARENA);
+  if (!ud) {
     lua_pop(L, 1);
-    return NULL;
-  }
-  ud->initialized = true;
-  luaL_setmetatable(L, API_TYPE_TOKENIZER_ARENA);
-  lua_pushlightuserdata(L, (void *) registry_key);
-  lua_pushvalue(L, -2);
-  lua_rawset(L, LUA_REGISTRYINDEX);
-  return ud;
-}
-
-static TokenizerArenaUserdata *tokenizer_push_runtime_arena(
-  lua_State *L,
-  const char *field_name,
-  const void *registry_key,
-  size_t initial_capacity
-) {
-  if (tokenizer_push_core_tokenizer(L)) {
-    lua_getfield(L, -1, field_name);
-    if (luaL_testudata(L, -1, API_TYPE_TOKENIZER_ARENA)) {
-      TokenizerArenaUserdata *ud = (TokenizerArenaUserdata *) lua_touserdata(L, -1);
-      lua_remove(L, -2);
-      return ud;
-    }
-    lua_pop(L, 1);
-
-    TokenizerArenaUserdata *ud =
-      (TokenizerArenaUserdata *) lua_newuserdata(L, sizeof(TokenizerArenaUserdata));
-    memset(ud, 0, sizeof(*ud));
-    if (!arena_init(&ud->arena, initial_capacity)) {
-      lua_pop(L, 2);
-      return NULL;
-    }
-    ud->initialized = true;
+    ud = lua_newuserdata(L, sizeof(*ud));
+    ud->initialized = arena_init(&ud->arena, 4096);
+    if (!ud->initialized) luaL_error(L, "failed to initialize tokenizer arena");
     luaL_setmetatable(L, API_TYPE_TOKENIZER_ARENA);
     lua_pushvalue(L, -1);
-    lua_setfield(L, -3, field_name);
-    lua_remove(L, -2);
-    return ud;
+    if (module) lua_setfield(L, -3, TOKENIZER_ARENA_FIELD);
+    else lua_rawsetp(L, LUA_REGISTRYINDEX, &tokenizer_arena_key);
   }
-
-  return tokenizer_push_registry_arena(L, registry_key, initial_capacity);
+  lua_pop(L, 3);
+  arena_reset(&ud->arena);
+  return &ud->arena;
 }
 
 static void tokenizer_import_symbols(lua_State *L, int syntax_idx, TokenizerSyntax *syntax) {
@@ -1006,7 +950,9 @@ static void tokenizer_import_symbols(lua_State *L, int syntax_idx, TokenizerSynt
         TokenizerSymbol *symbol = &syntax->symbols.items[syntax->symbols.count];
         memset(symbol, 0, sizeof(*symbol));
         symbol->key = tokenizer_string_dup_lua(L, -2);
-        symbol->value = tokenizer_string_dup_lua(L, -1);
+        if (symbol->key.len)
+          syntax->symbols.lengths[(unsigned char)*symbol->key.data] |= UINT64_C(1) << (symbol->key.len % 64);
+        symbol->value = tokenizer_import_type(L);
         syntax->symbols.count = next_count;
       }
     }
@@ -1042,6 +988,23 @@ static bool tokenizer_pattern_part_has_known_starter(
     (pattern->starters[part].any || pattern->starters[part].maybe_non_ascii);
 }
 
+static bool tokenizer_byte_set_has(const unsigned char bytes[32], unsigned char ch) {
+  return (bytes[ch / 8] & (unsigned char) (1u << (ch % 8))) != 0;
+}
+
+static bool tokenizer_pattern_can_start_at(
+  const TokenizerPattern *pattern,
+  int ch
+) {
+  if (pattern->disabled) return false;
+  const TokenizerStarterSet *set = &pattern->starters[0];
+  if (ch < 0) return set->unknown;
+  if (ch >= 128) return set->unknown || set->maybe_non_ascii;
+  if (set->unknown)
+    return !pattern->regex_starters || tokenizer_byte_set_has(pattern->regex_starters, ch);
+  return tokenizer_starter_has(set, ch);
+}
+
 static void tokenizer_syntax_finalize(TokenizerSyntax *syntax) {
   memset(syntax->starter_bytes, 0, sizeof(syntax->starter_bytes));
   syntax->has_unknown_starters = false;
@@ -1067,6 +1030,28 @@ static void tokenizer_syntax_finalize(TokenizerSyntax *syntax) {
   if (syntax->has_unknown_starters) {
     tokenizer_byte_set_add_range(syntax->starter_bytes, 0, 255);
   }
+
+  /* Build compact candidate lists once. Keep first-line rules in every
+   * list so their counters can exclude ordinary lines. */
+  if (!syntax->pattern_count) return;
+  unsigned *rules = malloc(130 * sizeof(*rules) * syntax->pattern_count);
+  if (!rules) return;
+  size_t count = 0;
+  for (int c = 0; c < 130; c++) {
+    syntax->offsets[c] = count;
+    for (size_t n = 0; n < syntax->pattern_count; n++) {
+      TokenizerPattern *p = &syntax->patterns[n];
+      if (p->first_line || tokenizer_pattern_can_start_at(p, c == 129 ? -1 : c))
+        rules[count++] = (unsigned)n;
+    }
+  }
+  syntax->offsets[130] = count;
+  if (count) {
+    unsigned *compact = realloc(rules, sizeof(*rules) * count);
+    syntax->candidates = compact ? compact : rules;
+  } else {
+    free(rules);
+  }
 }
 
 static void tokenizer_starter_add(TokenizerStarterSet *set, unsigned char ch) {
@@ -1088,9 +1073,6 @@ static bool tokenizer_starter_has(const TokenizerStarterSet *set, unsigned char 
   return (set->bytes[ch / 8] & (unsigned char) (1u << (ch % 8))) != 0;
 }
 
-static bool tokenizer_byte_set_has(const unsigned char bytes[32], unsigned char ch) {
-  return (bytes[ch / 8] & (unsigned char) (1u << (ch % 8))) != 0;
-}
 
 static void tokenizer_byte_set_add(unsigned char bytes[32], unsigned char ch) {
   bytes[ch / 8] |= (unsigned char) (1u << (ch % 8));
@@ -1103,49 +1085,6 @@ static void tokenizer_byte_set_add_range(
 ) {
   for (unsigned int ch = first; ch <= last; ch++) {
     tokenizer_byte_set_add(bytes, (unsigned char) ch);
-  }
-}
-
-static void tokenizer_starter_add_lua_class(TokenizerStarterSet *set, char ch) {
-  switch (ch) {
-    case 'a': case 'l': case 'u':
-      tokenizer_starter_add_range(set, 'A', 'Z');
-      tokenizer_starter_add_range(set, 'a', 'z');
-      set->maybe_non_ascii = true;
-      break;
-    case 'd':
-      tokenizer_starter_add_range(set, '0', '9');
-      set->maybe_non_ascii = true;
-      break;
-    case 'x':
-      tokenizer_starter_add_range(set, '0', '9');
-      tokenizer_starter_add_range(set, 'A', 'F');
-      tokenizer_starter_add_range(set, 'a', 'f');
-      break;
-    case 'w':
-      tokenizer_starter_add_range(set, 'A', 'Z');
-      tokenizer_starter_add_range(set, 'a', 'z');
-      tokenizer_starter_add_range(set, '0', '9');
-      set->maybe_non_ascii = true;
-      break;
-    case 's':
-      tokenizer_starter_add(set, ' ');
-      tokenizer_starter_add(set, '\t');
-      tokenizer_starter_add(set, '\r');
-      tokenizer_starter_add(set, '\n');
-      tokenizer_starter_add(set, '\f');
-      tokenizer_starter_add(set, '\v');
-      set->maybe_non_ascii = true;
-      break;
-    case 'p':
-      for (unsigned int c = 0; c < 128; c++) {
-        if (ispunct(c)) tokenizer_starter_add(set, (unsigned char) c);
-      }
-      set->maybe_non_ascii = true;
-      break;
-    default:
-      set->unknown = true;
-      break;
   }
 }
 
@@ -1311,81 +1250,6 @@ static void tokenizer_compute_regex_starters(
   if (!set->any && !set->maybe_non_ascii) set->unknown = true;
 }
 
-static void tokenizer_compute_lua_starters(
-  const char *code,
-  size_t code_len,
-  TokenizerStarterSet *set
-) {
-  memset(set, 0, sizeof(*set));
-  size_t i = 0;
-  while (i + 1 < code_len && code[i] == '(' && code[i + 1] == ')') i += 2;
-  if (i >= code_len) {
-    set->unknown = true;
-    return;
-  }
-
-  size_t atom_end = i + 1;
-  unsigned char ch = (unsigned char) code[i];
-  if (ch == '%' && i + 1 < code_len) {
-    char esc = code[i + 1];
-    if (strchr("ADLSUWPXCGZz", esc) || esc == 'b' || esc == 'f' || isdigit((unsigned char) esc)) {
-      set->unknown = true;
-    } else if (strchr("adluwxsp", esc)) {
-      tokenizer_starter_add_lua_class(set, esc);
-    } else {
-      tokenizer_starter_add(set, (unsigned char) esc);
-    }
-    atom_end = i + 2;
-    if (atom_end < code_len && strchr("?*-", code[atom_end])) set->unknown = true;
-    return;
-  }
-
-  if (ch == '[') {
-    i++;
-    if (i < code_len && code[i] == '^') {
-      set->unknown = true;
-      return;
-    }
-    for (; i < code_len && code[i] != ']'; i++) {
-      if (code[i] == '%' && i + 1 < code_len) {
-        char esc = code[++i];
-        if (strchr("ADLSUWPXSCGZz", esc)) {
-          set->unknown = true;
-          return;
-        }
-        if (strchr("adluwxsp", esc)) tokenizer_starter_add_lua_class(set, esc);
-        else tokenizer_starter_add(set, (unsigned char) esc);
-      } else if (i + 2 < code_len && code[i + 1] == '-' && code[i + 2] != ']') {
-        unsigned char first = (unsigned char) code[i];
-        unsigned char last = (unsigned char) code[i + 2];
-        if (first > last || first >= 128 || last >= 128) {
-          set->unknown = true;
-          return;
-        }
-        tokenizer_starter_add_range(set, first, last);
-        i += 2;
-      } else if ((unsigned char) code[i] >= 128) {
-        set->maybe_non_ascii = true;
-      } else {
-        tokenizer_starter_add(set, (unsigned char) code[i]);
-      }
-    }
-    if (i >= code_len) set->unknown = true;
-    atom_end = i + 1;
-    if (atom_end < code_len && strchr("?*-", code[atom_end])) set->unknown = true;
-    return;
-  }
-
-  if (ch == '.' || ch == '$' || ch == '(' || ch == ')') {
-    set->unknown = true;
-  } else if (ch >= 128) {
-    set->maybe_non_ascii = true;
-  } else {
-    tokenizer_starter_add(set, ch);
-  }
-  if (atom_end < code_len && strchr("?*-", code[atom_end])) set->unknown = true;
-}
-
 static bool tokenizer_lua_pattern_literal(
   const char *code,
   size_t code_len,
@@ -1397,7 +1261,7 @@ static bool tokenizer_lua_pattern_literal(
   for (size_t i = 0; i < code_len; i++) {
     unsigned char ch = (unsigned char) code[i];
     if (ch == '%') {
-      if (++i >= code_len) {
+      if (++i >= code_len || strchr("aAcCdDgGlLpPsStTuUwWxXzZbf0123456789", code[i])) {
         free(data);
         return false;
       }
@@ -1419,29 +1283,6 @@ static bool tokenizer_lua_pattern_literal(
   return true;
 }
 
-static bool tokenizer_lua_pattern_char_set_one(const char *code, size_t code_len) {
-  if (code_len < 3 || code[0] != '[' || code[1] == '^') return false;
-  size_t i = 1;
-  while (i < code_len && code[i] != ']') {
-    if (code[i] == '%' && i + 1 < code_len) {
-      char esc = code[i + 1];
-      if (strchr("ADLSUWPXSCGZz", esc)) return false;
-      i += 2;
-    } else {
-      i++;
-    }
-  }
-  return i == code_len - 1;
-}
-
-static bool tokenizer_code_equals(
-  const TokenizerString *code,
-  const char *literal
-) {
-  size_t len = strlen(literal);
-  return code->len == len && memcmp(code->data, literal, len) == 0;
-}
-
 static void tokenizer_import_fast_info(TokenizerPattern *pattern, int part) {
   const TokenizerString *code = &pattern->code[part];
   pattern->fast_kind[part] = TOKENIZER_FAST_NONE;
@@ -1449,64 +1290,39 @@ static void tokenizer_import_fast_info(TokenizerPattern *pattern, int part) {
     tokenizer_compute_regex_starters(code->data, code->len, &pattern->starters[part]);
     return;
   }
-  tokenizer_compute_lua_starters(code->data, code->len, &pattern->starters[part]);
-
-  if (tokenizer_code_equals(code, "%s+")) {
-    pattern->fast_kind[part] = TOKENIZER_FAST_WHITESPACE;
-    return;
-  }
 
   TokenizerString literal = {0};
   if (tokenizer_lua_pattern_literal(code->data, code->len, &literal)) {
     pattern->fast_literal[part] = literal;
     pattern->fast_kind[part] = TOKENIZER_FAST_LITERAL;
-    return;
-  }
-
-  if (code->len > 2 && memcmp(code->data + code->len - 2, ".*", 2) == 0) {
+  } else if (code->len > 2 && memcmp(code->data + code->len - 2, ".*", 2) == 0) {
     TokenizerString prefix = {0};
     if (tokenizer_lua_pattern_literal(code->data, code->len - 2, &prefix)) {
       pattern->fast_literal[part] = prefix;
       pattern->fast_kind[part] = TOKENIZER_FAST_LINE_COMMENT;
-      return;
     }
   }
 
-  if (
-    (code->len == sizeof("[%a_][%w_]*") - 1 &&
-     memcmp(code->data, "[%a_][%w_]*", code->len) == 0) ||
-    (code->len == sizeof("%a[%w_]*") - 1 &&
-     memcmp(code->data, "%a[%w_]*", code->len) == 0)
-  ) {
-    pattern->fast_kind[part] = TOKENIZER_FAST_IDENTIFIER;
+  TokenizerStarterSet *set = &pattern->starters[part];
+  if (pattern->fast_literal[part].data) {
+    unsigned char first = (unsigned char)pattern->fast_literal[part].data[0];
+    if (first < 128) tokenizer_starter_add(set, first);
+    else set->maybe_non_ascii = true;
     return;
   }
 
-  if (
-    (code->len == sizeof("[%a_][%w_]*%s*%f[(]") - 1 &&
-     memcmp(code->data, "[%a_][%w_]*%s*%f[(]", code->len) == 0) ||
-    (code->len == sizeof("%a[%w_]*%s*%f[(]") - 1 &&
-     memcmp(code->data, "%a[%w_]*%s*%f[(]", code->len) == 0)
-  ) {
-    pattern->fast_kind[part] = TOKENIZER_FAST_FUNCTION_IDENTIFIER;
+  utf8_pattern *program = Lutf8_compile_pattern(code->data, code->len);
+  if (!program) {
+    set->unknown = true;
     return;
   }
-
-  if (
-    (code->len == sizeof("[%a_][%w_]*()%s*%f[(]") - 1 &&
-     memcmp(code->data, "[%a_][%w_]*()%s*%f[(]", code->len) == 0) ||
-    (code->len == sizeof("%a[%w_]*()%s*%f[(]") - 1 &&
-     memcmp(code->data, "%a[%w_]*()%s*%f[(]", code->len) == 0)
-  ) {
-    pattern->fast_kind[part] = TOKENIZER_FAST_FUNCTION_IDENTIFIER_CAPTURE;
-    return;
-  }
-
-  if (tokenizer_lua_pattern_char_set_one(code->data, code->len)) {
-    pattern->fast_kind[part] = TOKENIZER_FAST_CHAR_SET_ONE;
-  } else if (part == 0) {
-    pattern->ascii_pattern = Lutf8_compile_ascii(code->data, code->len);
-    if (pattern->ascii_pattern) pattern->fast_kind[part] = TOKENIZER_FAST_ASCII_PATTERN;
+  pattern->compiled[part] = program;
+  pattern->fast_kind[part] = TOKENIZER_FAST_COMPILED;
+  /* Use the parsed atoms for both normal-run skipping and dispatch. A
+   * non-ASCII first byte alone cannot determine Unicode class membership. */
+  set->maybe_non_ascii = true;
+  for (int c = 0; c < 128; c++) {
+    if (Lutf8_can_start(program, (unsigned char)c)) tokenizer_starter_add(set, c);
   }
 }
 
@@ -1527,7 +1343,9 @@ static void tokenizer_import_code_part(
   tokenizer_import_fast_info(pattern, part);
 
   if (pattern->is_regex) {
-    regex_pattern_result result = regex_pattern_init(code, code_len);
+    /* PCRE2 bypasses JIT when ANCHORED is passed at match time. Openers
+     * always match at the cursor, while closers may also search ahead. */
+    regex_pattern_result result = regex_pattern_init(code, code_len, part == 0);
     if (!result.err) {
       pattern->regex[part] = result.val;
       pattern->regex_ready[part] = true;
@@ -1741,14 +1559,6 @@ static const char *tokenizer_memfind(
   return NULL;
 }
 
-static bool tokenizer_fast_is_identifier_start(unsigned char ch) {
-  return ch == '_' || isalpha(ch);
-}
-
-static bool tokenizer_fast_is_identifier_continue(unsigned char ch) {
-  return ch == '_' || isalnum(ch);
-}
-
 static bool tokenizer_fast_match_text(
   const TokenizerText *text,
   const TokenizerPattern *pattern,
@@ -1765,149 +1575,28 @@ static bool tokenizer_fast_match_text(
   const char *start = text->text + byte_pos - 1;
   size_t remaining = byte_pos <= text->byte_len ? text->byte_len - byte_pos + 1 : 0;
 
-  if (kind == TOKENIZER_FAST_LITERAL || kind == TOKENIZER_FAST_LINE_COMMENT) {
-    const TokenizerString *literal = &pattern->fast_literal[part];
-    const char *match = NULL;
-    if (anchored) {
-      if (remaining >= literal->len && memcmp(start, literal->data, literal->len) == 0) {
-        match = start;
-      }
-    } else {
-      match = tokenizer_memfind(start, remaining, literal->data, literal->len);
+  const TokenizerString *literal = &pattern->fast_literal[part];
+  const char *match = NULL;
+  if (anchored) {
+    if (remaining >= literal->len && memcmp(start, literal->data, literal->len) == 0) {
+      match = start;
     }
-    if (!match) return false;
-
-    size_t match_byte = (size_t) (match - text->text) + 1;
-    lua_Integer match_char = (lua_Integer) tokenizer_text_char_from_boundary(text, match_byte);
-    lua_Integer end_char;
-    if (kind == TOKENIZER_FAST_LINE_COMMENT) {
-      end_char = (lua_Integer) text->char_len;
-    } else {
-      size_t end_byte = match_byte + literal->len - 1;
-      end_char = (lua_Integer) tokenizer_text_char_from_byte(text, end_byte);
-    }
-    tokenizer_find_results_push(out, match_char);
-    tokenizer_find_results_push(out, end_char);
-    return true;
+  } else {
+    match = tokenizer_memfind(start, remaining, literal->data, literal->len);
   }
+  if (!match) return false;
 
-  if (kind == TOKENIZER_FAST_IDENTIFIER) {
-    if (remaining == 0) return false;
-    unsigned char first = (unsigned char) *start;
-    if (first >= 128) return false;
-    if (!tokenizer_fast_is_identifier_start(first)) return false;
-    size_t len = 1;
-    while (len < remaining && tokenizer_fast_is_identifier_continue((unsigned char) start[len])) {
-      len++;
-    }
-    tokenizer_find_results_push(out, next);
-    tokenizer_find_results_push(out, next + (lua_Integer) len - 1);
-    return true;
+  size_t match_byte = (size_t) (match - text->text) + 1;
+  lua_Integer match_char = tokenizer_text_char_from_boundary(text, match_byte, next);
+  lua_Integer end_char;
+  if (kind == TOKENIZER_FAST_LINE_COMMENT) {
+    end_char = (lua_Integer) text->char_len;
+  } else {
+    end_char = tokenizer_text_char_from_boundary(text, match_byte + literal->len, match_char) - 1;
   }
-
-  if (
-    kind == TOKENIZER_FAST_FUNCTION_IDENTIFIER ||
-    kind == TOKENIZER_FAST_FUNCTION_IDENTIFIER_CAPTURE
-  ) {
-    if (remaining == 0) return false;
-    unsigned char first = (unsigned char) *start;
-    if (first >= 128) return false;
-    if (!tokenizer_fast_is_identifier_start(first)) return false;
-    size_t ident_len = 1;
-    while (
-      ident_len < remaining &&
-      tokenizer_fast_is_identifier_continue((unsigned char) start[ident_len])
-    ) {
-      ident_len++;
-    }
-
-    size_t len = ident_len;
-    while (len < remaining && isspace((unsigned char) start[len])) len++;
-    if (len >= remaining || start[len] != '(') return false;
-
-    tokenizer_find_results_push(out, next);
-    tokenizer_find_results_push(out, next + (lua_Integer) len - 1);
-    if (kind == TOKENIZER_FAST_FUNCTION_IDENTIFIER_CAPTURE) {
-      tokenizer_find_results_push(out, next + (lua_Integer) ident_len);
-    }
-    return true;
-  }
-
-  if (kind == TOKENIZER_FAST_WHITESPACE) {
-    if (remaining == 0) return false;
-    const char *match = NULL;
-    if (anchored) {
-      if (isspace((unsigned char) *start)) match = start;
-    } else {
-      for (size_t i = 0; i < remaining; i++) {
-        if (isspace((unsigned char) start[i])) {
-          match = start + i;
-          break;
-        }
-      }
-    }
-    if (!match) return false;
-    size_t len = 1;
-    size_t match_remaining = remaining - (size_t) (match - start);
-    while (len < match_remaining && isspace((unsigned char) match[len])) len++;
-    lua_Integer match_char = next + (lua_Integer) (match - start);
-    tokenizer_find_results_push(out, match_char);
-    tokenizer_find_results_push(out, match_char + (lua_Integer) len - 1);
-    return true;
-  }
-
-  if (kind == TOKENIZER_FAST_CHAR_SET_ONE) {
-    if (!text->is_ascii || pattern->starters[part].unknown) return false;
-    const char *match = NULL;
-    if (anchored) {
-      if (remaining > 0 &&
-          tokenizer_starter_has(&pattern->starters[part], (unsigned char) *start)) {
-        match = start;
-      }
-    } else {
-      for (size_t i = 0; i < remaining; i++) {
-        if (tokenizer_starter_has(&pattern->starters[part], (unsigned char) start[i])) {
-          match = start + i;
-          break;
-        }
-      }
-    }
-    if (!match) return false;
-    lua_Integer match_char = next + (lua_Integer) (match - start);
-    tokenizer_find_results_push(out, match_char);
-    tokenizer_find_results_push(out, match_char);
-    return true;
-  }
-
-  return false;
-}
-
-static bool tokenizer_fast_kind_is_definitive(TokenizerFastKind kind) {
-  return kind != TOKENIZER_FAST_NONE &&
-    kind != TOKENIZER_FAST_ASCII_PATTERN &&
-    kind != TOKENIZER_FAST_LITERAL &&
-    kind != TOKENIZER_FAST_LINE_COMMENT &&
-    kind != TOKENIZER_FAST_CHAR_SET_ONE;
-}
-
-static bool tokenizer_text_has_ascii_at(const TokenizerText *text, lua_Integer char_pos) {
-  size_t byte_pos = tokenizer_text_byte_at(text, char_pos);
-  return byte_pos > 0 &&
-    byte_pos <= text->byte_len &&
-    ((unsigned char) text->text[byte_pos - 1]) < 128;
-}
-
-static bool tokenizer_pattern_can_start_at(
-  const TokenizerPattern *pattern,
-  int ch
-) {
-  if (pattern->disabled) return false;
-  const TokenizerStarterSet *set = &pattern->starters[0];
-  if (ch < 0) return set->unknown;
-  if (ch >= 128) return set->unknown || set->maybe_non_ascii;
-  if (set->unknown)
-    return !pattern->regex_starters || tokenizer_byte_set_has(pattern->regex_starters, ch);
-  return tokenizer_starter_has(set, ch);
+  tokenizer_find_results_push(out, match_char);
+  tokenizer_find_results_push(out, end_char);
+  return true;
 }
 
 static lua_Integer tokenizer_next_possible_start(
@@ -1955,16 +1644,23 @@ static bool tokenizer_find_text(
     bool anchored = at_start || pattern->whole_line[part];
     tokenizer_find_results_reset(out);
 
-    if (!close && anchored && pattern->ascii_pattern && text->is_ascii) {
-      if (!Lutf8_match_ascii(pattern->ascii_pattern, text->text, text->byte_len,
-          next, tokenizer_find_results_push_int64, out)) return false;
-    } else if (tokenizer_fast_match_text(text, pattern, part, next, anchored, out)) {
-      /* handled by fast path */
-    } else if (
-      tokenizer_fast_kind_is_definitive(pattern->fast_kind[part]) &&
-      tokenizer_text_has_ascii_at(text, next)
-    ) {
-      return false;
+    utf8_pattern *program = pattern->compiled[part];
+    if (program && text->utf8_valid && Lutf8_prepare_pattern(program, text->is_ascii)) {
+      if (!part && text->is_ascii && !pattern->escape.len)
+        pattern->ascii_matcher = Lutf8_ascii_matcher(program, &pattern->captures);
+      utf8_match m;
+      if (!Lutf8_find_compiled(program, text->text, text->byte_len,
+          tokenizer_text_byte_at(text, next), anchored, text->is_ascii, &m)) return false;
+      tokenizer_find_results_push(out, tokenizer_text_char_from_boundary(text, m.first, next));
+      tokenizer_find_results_push(out, tokenizer_text_char_from_boundary(text, m.last + 1, next) - 1);
+      for (size_t i = 0; i < m.count; i++) {
+        if (!m.captures[i].end) {
+          size_t pos = tokenizer_text_char_from_boundary(text, m.captures[i].start, next);
+          tokenizer_find_results_push(out, pos);
+        }
+      }
+    } else if (pattern->fast_literal[part].data) {
+      if (!tokenizer_fast_match_text(text, pattern, part, next, anchored, out)) return false;
     } else {
       pattern->fallback_match_calls++;
       tokenizer_find_results_reset(scratch);
@@ -1977,7 +1673,7 @@ static bool tokenizer_find_text(
           tokenizer_find_results_push_int64, scratch, NULL
         );
       } else {
-        RegexOption options = anchored ? REGEX_OPTION_ANCHORED : 0;
+        RegexOption options = anchored && part != 0 ? REGEX_OPTION_ANCHORED : 0;
         if (text->utf8_valid) options |= REGEX_OPTION_NO_UTF_CHECK;
         found = regex_pattern_find_noalloc(
           &pattern->regex[part],
@@ -1990,19 +1686,16 @@ static bool tokenizer_find_text(
         return false;
       }
 
-      lua_Integer start_char =
-        (lua_Integer) tokenizer_text_char_from_boundary(text, scratch->values[0]);
+      lua_Integer start_char = tokenizer_text_char_from_boundary(text, scratch->values[0], next);
       lua_Integer end_char = scratch->values[1] < scratch->values[0]
         ? start_char - 1
-        : (lua_Integer) tokenizer_text_char_from_byte(text, scratch->values[1]);
+        : tokenizer_text_char_from_boundary(text, scratch->values[1] + 1, start_char) - 1;
 
       tokenizer_find_results_push(out, start_char);
       tokenizer_find_results_push(out, end_char);
       for (int i = 2; i < scratch->count; i++) {
-        tokenizer_find_results_push(
-          out,
-          (lua_Integer) tokenizer_text_char_from_boundary(text, (size_t) scratch->values[i])
-        );
+        size_t pos = tokenizer_text_char_from_boundary(text, scratch->values[i], next);
+        tokenizer_find_results_push(out, pos);
       }
     }
 
@@ -2091,11 +1784,12 @@ static int f_tokenizer_get_syntax_stats(lua_State *L) {
   lua_setfield(L, -2, "fallback_patterns");
   lua_pushboolean(L, syntax->has_unknown_starters);
   lua_setfield(L, -2, "has_unknown_starters");
-  lua_pushinteger(L, (lua_Integer) syntax->skipped_by_starter);
-  lua_setfield(L, -2, "skipped_by_starter");
   lua_pushinteger(L, (lua_Integer) syntax->normal_run_skips);
   lua_setfield(L, -2, "normal_run_skips");
 
+  /* Each successful rule ends one scan. Derive the skipped counts here
+   * without touching excluded rules in the tokenizer's inner loop. */
+  uint64_t reached = syntax->starts, skipped = 0;
   uint64_t fallback_match_calls = 0;
   lua_newtable(L);
   for (size_t i = 0; i < syntax->pattern_count; i++) {
@@ -2106,11 +1800,15 @@ static int f_tokenizer_get_syntax_stats(lua_State *L) {
     lua_setfield(L, -2, "fast_kind");
     lua_pushinteger(L, (lua_Integer) pattern->fast_kind[1]);
     lua_setfield(L, -2, "close_fast_kind");
+    lua_pushboolean(L, Lutf8_has_jit(pattern->compiled[0]) || Lutf8_has_jit(pattern->compiled[1]));
+    lua_setfield(L, -2, "jit");
     lua_pushboolean(L, pattern->starters[0].unknown);
     lua_setfield(L, -2, "unknown_starter");
     lua_pushinteger(L, (lua_Integer) pattern->fallback_match_calls);
     lua_setfield(L, -2, "fallback_match_calls");
-    lua_pushinteger(L, (lua_Integer) pattern->skipped_by_starter);
+    skipped += reached - pattern->attempted;
+    lua_pushinteger(L, (lua_Integer) (reached - pattern->attempted));
+    reached -= pattern->accepted;
     lua_setfield(L, -2, "skipped_by_starter");
     if (pattern->display_pattern.data) {
       lua_pushlstring(L, pattern->display_pattern.data, pattern->display_pattern.len);
@@ -2127,6 +1825,8 @@ static int f_tokenizer_get_syntax_stats(lua_State *L) {
     lua_rawseti(L, -2, (int) i + 1);
   }
   lua_setfield(L, -2, "pattern_stats");
+  lua_pushinteger(L, (lua_Integer) skipped);
+  lua_setfield(L, -2, "skipped_by_starter");
   lua_pushinteger(L, (lua_Integer) fallback_match_calls);
   lua_setfield(L, -2, "fallback_match_calls");
   return 1;
@@ -2252,34 +1952,11 @@ static int f_tokenizer_tokenize(lua_State *L) {
     L, resume_idx, text_value, text_len_bytes, &cache_idx
   );
 
-  TokenizerArenaUserdata *text_arena = tokenizer_push_runtime_arena(
-    L,
-    TOKENIZER_TEXT_ARENA_FIELD,
-    &tokenizer_text_arena_key,
-    4096
-  );
-  if (!text_arena) {
-    return luaL_error(L, "failed to initialize tokenizer text arena");
-  }
-  arena_reset(&text_arena->arena);
-  lua_pop(L, 1);
-
-  TokenizerArenaUserdata *token_arena = tokenizer_push_runtime_arena(
-    L,
-    TOKENIZER_TOKEN_ARENA_FIELD,
-    &tokenizer_token_arena_key,
-    4096
-  );
-  if (!token_arena) {
-    return luaL_error(L, "failed to initialize tokenizer token arena");
-  }
-  arena_reset(&token_arena->arena);
-  lua_pop(L, 1);
-
+  TokenizerScratch scratch = { .L = L };
   TokenizerText text;
   if (cache) {
     text = cache->text;
-  } else if (!tokenizer_text_init(&text, &text_arena->arena, text_value, text_len_bytes)) {
+  } else if (!tokenizer_text_init(&text, &scratch, text_value, text_len_bytes)) {
     return luaL_error(L, "failed to allocate tokenizer text offsets");
   }
 
@@ -2287,12 +1964,15 @@ static int f_tokenizer_tokenize(lua_State *L) {
   tokenizer_state_init_from_lua(L, 3, &state, true);
 
   TokenizerTokenBuffer tokens;
+  tokens.scratch = &scratch;
+  tokens.items = tokens.local;
+  tokens.count = 0;
+  tokens.cap = sizeof(tokens.local) / sizeof(tokens.local[0]);
 
   if (incoming_syntax->pattern_count == 0) {
-    tokenizer_token_buffer_init(&tokens, &token_arena->arena);
     tokenizer_token_buffer_append(
       &tokens,
-      "normal",
+      normal_type,
       1,
       (lua_Integer) text.char_len,
       tokenizer_text_is_space(text.text, text.byte_len)
@@ -2317,13 +1997,12 @@ static int f_tokenizer_tokenize(lua_State *L) {
     tokenizer_state_uninit(&state);
     tokenizer_state_init_from_lua(L, -1, &state, true);
     lua_pop(L, 1);
-    tokenizer_token_buffer_init(&tokens, &token_arena->arena);
     if (cache) {
       existing_result = res_idx;
       if (cache->complete_count) {
         prefix = cache->complete_count - 2;
         lua_rawgeti(L, res_idx, (int) cache->complete_count - 1);
-        const char *type = lua_tostring(L, -1);
+        TokenizerType type = { lua_tostring(L, -1), LUA_NOREF };
         lua_rawgeti(L, res_idx, (int) cache->complete_count);
         size_t len;
         const char *segment = lua_tolstring(L, -1, &len);
@@ -2334,8 +2013,6 @@ static int f_tokenizer_tokenize(lua_State *L) {
     } else {
       tokenizer_token_buffer_init_from_resume(L, &tokens, &text, res_idx);
     }
-  } else {
-    tokenizer_token_buffer_init(&tokens, &token_arena->arena);
   }
 
   TokenizerCursor cursor;
@@ -2351,7 +2028,7 @@ static int f_tokenizer_tokenize(lua_State *L) {
       size_t complete_count = prefix + tokens.count * 2;
       TokenizerTokenSpan last = {0};
       if (tokens.count) last = tokens.items[tokens.count - 1];
-      tokenizer_token_buffer_push(&tokens, &text, "incomplete", i, (lua_Integer) text.char_len);
+      tokenizer_token_buffer_push(&tokens, &text, incomplete_type, i, (lua_Integer) text.char_len);
       int result_idx = tokenizer_token_buffer_to_lua(L, &tokens, &text, existing_result, prefix);
       lua_pushliteral(L, "\0");
       lua_newtable(L);
@@ -2378,7 +2055,7 @@ static int f_tokenizer_tokenize(lua_State *L) {
       bool found = tokenizer_find_text(
         L, &text, pattern, i, false, true, &find_results, &raw_find_results
       );
-      const char *token_type = tokenizer_pattern_type(pattern, 1);
+      TokenizerType token_type = tokenizer_pattern_type(pattern, 1);
       bool cont = true;
 
       if (cursor.subsyntax_info && !found) {
@@ -2442,7 +2119,7 @@ static int f_tokenizer_tokenize(lua_State *L) {
       ? i
       : tokenizer_next_possible_start(cursor.current_syntax, &text, i);
     if (next_possible > i) {
-      tokenizer_token_buffer_push(&tokens, &text, "normal", i, next_possible - 1);
+      tokenizer_token_buffer_push(&tokens, &text, normal_type, i, next_possible - 1);
       cursor.current_syntax->normal_run_skips++;
       i = next_possible;
       if ((size_t) i > text.char_len) break;
@@ -2450,18 +2127,39 @@ static int f_tokenizer_tokenize(lua_State *L) {
 
     size_t byte_pos = tokenizer_text_byte_at(&text, i);
     int ch = byte_pos <= text.byte_len ? (unsigned char) text.text[byte_pos - 1] : -1;
-    for (size_t n = 0; n < cursor.current_syntax->pattern_count; n++) {
-      TokenizerPattern *pattern = &cursor.current_syntax->patterns[n];
-      if (pattern->first_line && !first_line) continue;
-      if ((pattern->whole_line[0] && i > 1) || !tokenizer_pattern_can_start_at(pattern, ch)) {
-        cursor.current_syntax->skipped_by_starter++;
-        pattern->skipped_by_starter++;
+    TokenizerSyntax *syntax = cursor.current_syntax;
+    unsigned key = ch < 0 ? 129 : ch >= 128 ? 128 : (unsigned)ch;
+    size_t from = syntax->candidates ? syntax->offsets[key] : 0;
+    size_t to = syntax->candidates ? syntax->offsets[key + 1] : syntax->pattern_count;
+    syntax->starts++;
+    for (size_t k = from; k < to; k++) {
+      size_t n = syntax->candidates ? syntax->candidates[k] : k;
+      TokenizerPattern *pattern = &syntax->patterns[n];
+      if (pattern->first_line && !first_line) {
+        pattern->attempted++;
         continue;
       }
-      bool found = tokenizer_find_text(
+      if (pattern->whole_line[0] && i > 1) continue;
+      if ((!syntax->candidates || pattern->first_line) && !tokenizer_pattern_can_start_at(pattern, ch))
+        continue;
+      pattern->attempted++;
+      /* Most attempts are anchored failures. Once a rule has been prepared,
+       * call it directly when character indices coincide with byte offsets. */
+      if (text.is_ascii && pattern->ascii_matcher) {
+        utf8_capture captures[LUA_MAXCAPTURES];
+        const char *end = pattern->ascii_matcher(
+          text.text + (i - 1), text.text + text.byte_len, text.text, captures
+        );
+        if (!end) continue;
+        tokenizer_find_results_reset(&find_results);
+        tokenizer_find_results_push(&find_results, i);
+        tokenizer_find_results_push(&find_results, end - text.text);
+        for (size_t j = 0; j < pattern->captures; j++) {
+          if (!captures[j].end) tokenizer_find_results_push(&find_results, captures[j].start);
+        }
+      } else if (!tokenizer_find_text(
         L, &text, pattern, i, true, false, &find_results, &raw_find_results
-      );
-      if (!found) continue;
+      )) continue;
       if (find_results.values[0] > find_results.values[1] && !pattern->has_subsyntax) {
         tokenizer_report_bad_pattern(
           L,
@@ -2520,12 +2218,13 @@ static int f_tokenizer_tokenize(lua_State *L) {
         }
       }
       i = find_results.values[1] + 1;
+      pattern->accepted++;
       matched = true;
       break;
     }
 
     if (!matched) {
-      tokenizer_token_buffer_push(&tokens, &text, "normal", i, i);
+      tokenizer_token_buffer_push(&tokens, &text, normal_type, i, i);
       i++;
     }
   }

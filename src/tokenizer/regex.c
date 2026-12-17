@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
-regex_pattern_result regex_pattern_init(const char* pattern, size_t pattern_len) {
+regex_pattern_result regex_pattern_init(const char* pattern, size_t pattern_len, bool anchored) {
   regex_pattern_result result = {false, NULL, {NULL, NULL, 0, NULL}};
   pcre2_code* re = NULL;
 
@@ -13,7 +13,7 @@ regex_pattern_result regex_pattern_init(const char* pattern, size_t pattern_len)
 
   re = pcre2_compile(
     (PCRE2_SPTR)pattern,
-    pattern_len, PCRE2_UTF,
+    pattern_len, PCRE2_UTF | (anchored ? PCRE2_ANCHORED : 0),
     &errornumber, &erroroffset, NULL
   );
 
@@ -240,7 +240,17 @@ bool regex_pattern_find_noalloc(
     if (errmsg) *errmsg = "failed to allocate regex match data";
     return false;
   }
-  int rc = pcre2_match(self->re, (PCRE2_SPTR)&subject[base_offset], subject_len, 0, opts, md, NULL);
+  PCRE2_SPTR start = (PCRE2_SPTR)&subject[base_offset];
+  /* Call the JIT directly only for validated UTF-8 with no match-time
+   * anchoring. Use the interpreter when JIT is unavailable for this
+   * pattern or a deeply nested match runs out of JIT stack. */
+  int rc = PCRE2_ERROR_JIT_BADOPTION;
+  if (opts == REGEX_OPTION_NO_UTF_CHECK) {
+    rc = pcre2_jit_match(self->re, start, subject_len, 0, opts, md, NULL);
+  }
+  if (rc == PCRE2_ERROR_JIT_BADOPTION || rc == PCRE2_ERROR_JIT_STACKLIMIT) {
+    rc = pcre2_match(self->re, start, subject_len, 0, opts | PCRE2_NO_JIT, md, NULL);
+  }
   if (rc < 0) {
     if (rc != PCRE2_ERROR_NOMATCH && errmsg) *errmsg = "regex matching error";
     return false;

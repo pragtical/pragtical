@@ -402,6 +402,42 @@ if not get_option('source-only')
     )
 
     pragtical_deps = [lua_dep, sdl_dep, sdl_image, sdl_mixer, freetype_dep, harfbuzz_pragtical_dep, pcre2_dep, uchardet_dep, libm, libdl, librt]
+
+    # Load the wrap explicitly because this project defaults to nofallback.
+    sljit_opt = get_option('lutf8_jit')
+    sljit_dep = disabler()
+    force_sljit_wrap = (get_option('wrap_mode') == 'forcefallback'
+                        or 'sljit' in get_option('force_fallback_for'))
+    if not sljit_opt.disabled() and not force_sljit_wrap
+        sljit_dep = dependency('sljit', version: '>=0.95', required: false)
+    endif
+    if not sljit_dep.found()
+        sljit_project = subproject('sljit', required: sljit_opt,
+            default_options: default_fallback_options)
+        if sljit_project.found()
+            sljit_dep = sljit_project.get_variable('sljit_dep')
+        endif
+    endif
+    if sljit_dep.found()
+        # Let SLJIT detect the target CPU, including during cross builds.
+        if cc.compiles('''
+            #include <sljitLir.h>
+            #if defined(SLJIT_CONFIG_UNSUPPORTED) && SLJIT_CONFIG_UNSUPPORTED
+            #error Unsupported SLJIT target
+            #endif
+            _Static_assert(sizeof(void *) == (1 << SLJIT_WORD_SHIFT), "Unsupported pointer size");
+        ''', dependencies: sljit_dep.partial_dependency(compile_args: true, includes: true),
+            name: 'SLJIT support for the target')
+            pragtical_deps += sljit_dep
+            pragtical_cargs += '-DLUTF8_JIT'
+            if sljit_dep.type_name() == 'internal'
+                install_data(sljit_project.get_variable('sljit_license'),
+                    install_dir: pragtical_docdir, rename: 'sljit-LICENSE')
+            endif
+        elif sljit_opt.enabled()
+            error('SLJIT does not support the target architecture or ABI')
+        endif
+    endif
 endif
 
 lua_compat_needed = lua_dep.version() < '5.3.0'

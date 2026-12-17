@@ -51,6 +51,7 @@ void ren_font_free(RenFont *font);
 void ren_font_reset_loaded_atlases(void);
 int ren_font_get_metadata(const char *path, FontMetaData **data, int *count, bool *monospaced);
 int ren_font_group_get_tab_size(RenFont **font);
+bool ren_font_group_has_ligatures(RenFont **fonts);
 int ren_font_group_get_height(RenFont **font);
 int ren_font_group_get_style(RenFont **font);
 int ren_font_group_get_underline_thickness(RenFont **font);

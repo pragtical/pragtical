@@ -22,6 +22,19 @@ local search = {}
 ---@type core.doc.searchoptions
 local default_opt = {}
 
+-- Navigation, match counting and replacement share the current query.
+local last_pattern, compiled_pattern
+
+---@param text string
+---@return utf8extra.pattern
+function search.compile_pattern(text)
+  if text ~= last_pattern then
+    compiled_pattern = utf8extra.compile(text)
+    last_pattern = text
+  end
+  return compiled_pattern
+end
+
 ---Helper to initialize search.find() parameters to sane defaults.
 ---@param doc core.doc
 ---@param line integer
@@ -71,9 +84,9 @@ function search.is_whole_match(text, first, last, binary)
 end
 
 ---Perform a reverse/backward search.
----@param func fun(s:string, pattern:string|regex, init:integer, plain:boolean)
+---@param func fun(s:string, pattern:string|regex|utf8extra.pattern, init:integer, plain:boolean)
 ---@param text string
----@param pattern string|regex
+---@param pattern string|regex|utf8extra.pattern
 ---@param index integer
 ---@param plain boolean
 local function rfind(func, text, pattern, index, plain)
@@ -106,6 +119,7 @@ function search.find(doc, line, col, text, opt)
     pattern = regex.compile(text, opt.no_case and "i" or "")
     search_func = regex_func
   elseif opt.pattern and not doc.binary then
+    pattern = search.compile_pattern(text)
     search_func = string.ufind_offsets
   end
   local start, finish, step = line, #doc.lines, 1

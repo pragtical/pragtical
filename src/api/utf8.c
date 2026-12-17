@@ -24,9 +24,7 @@
  * SOFTWARE.
  */
 
-#include <lua.h>
-#include <lauxlib.h>
-#include <lualib.h>
+#include "api.h"
 
 #include <assert.h>
 #include <string.h>
@@ -1140,10 +1138,6 @@ static int Lutf8_ncasecmp (lua_State *L) {
 
 /* utf8 pattern matching implement */
 
-#ifndef   LUA_MAXCAPTURES
-# define  LUA_MAXCAPTURES  32
-#endif /* LUA_MAXCAPTURES */
-
 #define CAP_UNFINISHED (-1)
 #define CAP_POSITION   (-2)
 
@@ -1519,14 +1513,145 @@ static int nospecials (const char *p, const char * ep) {
 }
 
 
+#define UTF8_PATTERN "utf8extra.pattern"
+
+typedef struct {
+  utf8_pattern *program;
+  int subject_ref;
+  const char *subject;
+  bool ascii, valid, literal;
+  size_t len;
+  char source[];
+} LuaPattern;
+
+static int Lutf8_compile(lua_State *L) {
+  size_t len;
+  const char *source = luaL_checklstring(L, 1, &len);
+  LuaPattern *p = lua_newuserdata(L, sizeof(*p) + len + 1);
+  p->program = NULL;
+  p->subject_ref = LUA_NOREF;
+  p->subject = NULL;
+  p->len = len;
+  p->literal = nospecials(source, source + len);
+  memcpy(p->source, source, len + 1);
+  luaL_getmetatable(L, UTF8_PATTERN);
+  lua_setmetatable(L, -2);
+  size_t anchor = source[0] == '^';
+  p->program = Lutf8_compile_pattern(p->source + anchor, len - anchor);
+  Lutf8_prepare_pattern(p->program, Lutf8_is_ascii(source, len));
+  return 1;
+}
+
+static int pattern_gc(lua_State *L) {
+  LuaPattern *p = luaL_checkudata(L, 1, UTF8_PATTERN);
+  Lutf8_free_pattern(p->program);
+  p->program = NULL;
+  luaL_unref(L, LUA_REGISTRYINDEX, p->subject_ref);
+  p->subject_ref = LUA_NOREF;
+  p->subject = NULL;
+  return 0;
+}
+
+static int pattern_is_jit(lua_State *L) {
+  LuaPattern *p = luaL_checkudata(L, 1, UTF8_PATTERN);
+  lua_pushboolean(L, Lutf8_has_jit(p->program));
+  return 1;
+}
+
+/* Keep the last long subject alive so repeated searches on the same line
+ * don't rescan the entire string for non-ASCII bytes on every match. */
+static bool prepare_subject(lua_State *L, LuaPattern *p, const char *s, const char *es, bool *ascii) {
+  if (!p || !p->program) return false;
+  size_t len = es - s;
+  if (s == p->subject) {
+    *ascii = p->ascii;
+    return p->valid;
+  }
+  *ascii = Lutf8_is_ascii(s, len);
+  bool valid = (*ascii || Lutf8_isvalid(s, len)) && Lutf8_prepare_pattern(p->program, *ascii);
+  /* For short ASCII strings the word-at-a-time scan costs less than a
+   * registry write. Unicode validation pays for itself much sooner. */
+  if (len > (*ascii ? 256 : 32)) {
+    lua_pushvalue(L, 1);
+    if (p->subject_ref == LUA_NOREF) p->subject_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    else lua_rawseti(L, LUA_REGISTRYINDEX, p->subject_ref);
+    p->subject = s;
+    p->ascii = *ascii;
+    p->valid = valid;
+  } else if (p->subject_ref != LUA_NOREF) {
+    luaL_unref(L, LUA_REGISTRYINDEX, p->subject_ref);
+    p->subject_ref = LUA_NOREF;
+    p->subject = NULL;
+  }
+  return valid;
+}
+
+/* Methods take the pattern first. Normalize to the string.u* argument order
+ * so gmatch can keep the subject and the compiled object in its closure. */
+static LuaPattern *pattern_args(lua_State *L, const char **s, const char **es,
+                               const char **p, const char **ep) {
+  if (lua_type(L, 1) == LUA_TUSERDATA) {
+    luaL_checkany(L, 2);
+    lua_pushvalue(L, 1);
+    lua_remove(L, 1);
+    lua_insert(L, 2);
+  }
+  *s = check_utf8(L, 1, es);
+  if (lua_type(L, 2) != LUA_TUSERDATA) {
+    *p = check_utf8(L, 2, ep);
+    return NULL;
+  }
+  LuaPattern *compiled = luaL_checkudata(L, 2, UTF8_PATTERN);
+  *p = compiled->source;
+  *ep = *p + compiled->len;
+  return compiled;
+}
+
+static int push_compiled_match(lua_State *L, const char *s, const utf8_match *m,
+                               bool find, bool ascii) {
+  const char *start = s + (m->first - 1), *end = s + m->last;
+  if (!find && !m->count) {
+    lua_pushlstring(L, start, end - start);
+    return 1;
+  }
+  luaL_checkstack(L, (int)m->count + 2, "too many captures");
+  if (find) {
+    size_t first = ascii ? m->first : utf8_length(s, start) + 1;
+    lua_pushinteger(L, first);
+    lua_pushinteger(L, ascii ? m->last : first - 1 + utf8_length(start, end));
+  }
+  for (size_t i = 0; i < m->count; i++) {
+    utf8_capture cap = m->captures[i];
+    const char *begin = s + (cap.start - 1);
+    if (cap.end) lua_pushlstring(L, begin, cap.end - cap.start);
+    else lua_pushinteger(L, ascii ? cap.start : utf8_length(s, begin) + 1);
+  }
+  return (int)m->count + (find ? 2 : 0);
+}
+
 /* utf8 pattern matching interface */
 
 static int find_aux (lua_State *L, int find) {
-  const char *es, *s = check_utf8(L, 1, &es);
-  const char *ep, *p = check_utf8(L, 2, &ep);
+  const char *s, *es, *p, *ep;
+  LuaPattern *compiled = pattern_args(L, &s, &es, &p, &ep);
   lua_Integer idx = luaL_optinteger(L, 3, 1);
   const char *init;
   if (!idx) idx = 1;
+  bool ascii;
+  if (compiled && !(find && (compiled->literal || lua_toboolean(L, 4))) && prepare_subject(L, compiled, s, es, &ascii)) {
+    utf8_match m;
+    lua_Integer pos = ascii ? byte_relat(idx, es - s) : 0;
+    if (!ascii) {
+      init = utf8_relat(s, es, CAST(int, idx));
+      if (init) pos = init - s + 1;
+    }
+    if (pos && Lutf8_find_compiled(compiled->program, s, es - s, pos, *p == '^', ascii, &m))
+      return push_compiled_match(L, s, &m, find, ascii);
+    if (pos || idx > 0) {
+      lua_pushnil(L);
+      return 1;
+    }
+  }
   init = utf8_relat(s, es, CAST(int, idx));
   if (init == NULL) {
     if (idx > 0) {
@@ -1592,16 +1717,28 @@ static bool store_match_offset(void *ctx, int64_t offset) {
 }
 
 static int Lutf8_find_offsets(lua_State *L) {
-  size_t len, plen;
-  const char *s = luaL_checklstring(L, 1, &len);
-  const char *p = luaL_checklstring(L, 2, &plen);
+  const char *s, *es, *p, *ep;
+  LuaPattern *compiled = pattern_args(L, &s, &es, &p, &ep);
+  size_t len = es - s, plen = ep - p;
   lua_Integer pos = byte_relat(luaL_optinteger(L, 3, 1), len);
   if (pos < 1) pos = 1;
   if ((size_t)pos <= len)
     luaL_argcheck(L, !iscont(s + pos - 1), 3, "initial position is a continuation byte");
+  bool plain = lua_toboolean(L, 4) || (compiled && compiled->literal);
+  bool ascii;
+  if (!plain && prepare_subject(L, compiled, s, es, &ascii)) {
+    utf8_match m;
+    if (Lutf8_find_compiled(compiled->program, s, len, (size_t)pos, *p == '^', ascii, &m)) {
+      lua_pushinteger(L, (lua_Integer)m.first);
+      lua_pushinteger(L, (lua_Integer)m.last);
+      return 2;
+    }
+    lua_pushnil(L);
+    return 1;
+  }
   MatchOffsets match = {0};
   const char *err = NULL;
-  if (Lutf8_find_byte_offsets(s, len, p, plen, (size_t)pos, lua_toboolean(L, 4),
+  if (Lutf8_find_byte_offsets(s, len, p, plen, (size_t)pos, plain,
                               store_match_offset, &match, &err)) {
     lua_pushinteger(L, match.offsets[0]);
     lua_pushinteger(L, match.offsets[1]);
@@ -1617,6 +1754,22 @@ static int Lutf8_match (lua_State *L) { return find_aux(L, 0); }
 static int gmatch_aux (lua_State *L) {
   MatchState ms;
   const char *es, *s = check_utf8(L, lua_upvalueindex(1), &es);
+  size_t start = (size_t)lua_tointeger(L, lua_upvalueindex(3));
+  if (start > (size_t)(es - s)) return 0;
+  if (lua_type(L, lua_upvalueindex(2)) == LUA_TUSERDATA) {
+    LuaPattern *pattern = luaL_checkudata(L, lua_upvalueindex(2), UTF8_PATTERN);
+    utf8_match m;
+    bool ascii = lua_toboolean(L, lua_upvalueindex(4));
+    if (!pattern->program ||
+        !Lutf8_find_compiled(pattern->program, s, es - s, start + 1, false, ascii, &m))
+      return 0;
+    size_t next = m.last;
+    if (m.last < m.first)
+      next = s + next == es ? next + 1 : (size_t)(utf8_next(s + next, es) - s);
+    lua_pushinteger(L, next);
+    lua_replace(L, lua_upvalueindex(3));
+    return push_compiled_match(L, s, &m, false, ascii);
+  }
   const char *ep, *p = check_utf8(L, lua_upvalueindex(2), &ep);
   const char *src;
   ms.L = L;
@@ -1624,7 +1777,7 @@ static int gmatch_aux (lua_State *L) {
   ms.src_init = s;
   ms.src_end = es;
   ms.p_end = ep;
-  for (src = s + (size_t)lua_tointeger(L, lua_upvalueindex(3));
+  for (src = s + start;
        src <= ms.src_end;
        src = utf8_next(src, ms.src_end)) {
     const char *e;
@@ -1632,7 +1785,7 @@ static int gmatch_aux (lua_State *L) {
     assert(ms.matchdepth == MAXCCALLS);
     if ((e = match(&ms, src, p)) != NULL) {
       lua_Integer newstart = e-s;
-      if (e == src) newstart++;  /* empty match? go at least one position */
+      if (e == src) newstart = e == es ? newstart + 1 : utf8_next(e, es) - s;
       lua_pushinteger(L, newstart);
       lua_replace(L, lua_upvalueindex(3));
       return push_captures(&ms, src, e);
@@ -1643,11 +1796,18 @@ static int gmatch_aux (lua_State *L) {
 }
 
 static int Lutf8_gmatch (lua_State *L) {
-  luaL_checkstring(L, 1);
-  luaL_checkstring(L, 2);
+  const char *s, *es, *p, *ep;
+  LuaPattern *compiled = pattern_args(L, &s, &es, &p, &ep);
   lua_settop(L, 2);
+  /* Unlike find, gmatch treats a leading caret as a literal. */
+  bool ascii = false;
+  if (compiled && (*p == '^' || !prepare_subject(L, compiled, s, es, &ascii))) {
+    lua_pushlstring(L, p, ep - p);
+    lua_replace(L, 2);
+  }
   lua_pushinteger(L, 0);
-  lua_pushcclosure(L, gmatch_aux, 3);
+  lua_pushboolean(L, ascii);
+  lua_pushcclosure(L, gmatch_aux, 4);
   return 1;
 }
 
@@ -1704,8 +1864,8 @@ static void add_value (MatchState *ms, luaL_Buffer *b, const char *s, const char
 }
 
 static int Lutf8_gsub (lua_State *L) {
-  const char *es, *s = check_utf8(L, 1, &es);
-  const char *ep, *p = check_utf8(L, 2, &ep);
+  const char *s, *es, *p, *ep;
+  LuaPattern *compiled = pattern_args(L, &s, &es, &p, &ep);
   int tr = lua_type(L, 3);
   lua_Integer max_s = luaL_optinteger(L, 4, (es-s)+1);
   int anchor = (*p == '^');
@@ -1722,11 +1882,28 @@ static int Lutf8_gsub (lua_State *L) {
   ms.src_init = s;
   ms.src_end = es;
   ms.p_end = ep;
+  bool ascii;
+  bool prepared = prepare_subject(L, compiled, s, es, &ascii);
   while (n < max_s) {
     const char *e;
     ms.level = 0;
     assert(ms.matchdepth == MAXCCALLS);
-    e = match(&ms, s, p);
+    if (prepared && compiled->program) {
+      utf8_match m;
+      e = NULL;
+      if (Lutf8_find_compiled(compiled->program, ms.src_init, es - ms.src_init,
+                           (s - ms.src_init) + 1, true, ascii, &m)) {
+        e = ms.src_init + m.last;
+        ms.level = (int)m.count;
+        for (int i = 0; i < ms.level; i++) {
+          utf8_capture cap = m.captures[i];
+          ms.capture[i].init = ms.src_init + (cap.start - 1);
+          ms.capture[i].len = cap.end ? (ptrdiff_t)(cap.end - cap.start) : CAP_POSITION;
+        }
+      }
+    } else {
+      e = match(&ms, s, p);
+    }
     if (e) {
       n++;
       add_value(&ms, &b, s, e, tr);
@@ -1746,7 +1923,7 @@ static int Lutf8_gsub (lua_State *L) {
   return 2;
 }
 
-static int Lutf8_isvalid(lua_State *L) {
+static int utf8_isvalid_lua(lua_State *L) {
   const char *e, *s = check_utf8(L, 1, &e);
   const char *invalid = utf8_invalid_offset(s, e);
   lua_pushboolean(L, invalid == NULL);
@@ -1955,6 +2132,22 @@ static const char UTF8PATT[] = "[%z\1-\x7F\xC2-\xF4][\x80-\xBF]*";
 #endif
 
 int luaopen_utf8extra (lua_State *L) {
+  luaL_Reg methods[] = {
+    { "__gc", pattern_gc },
+    { "is_jit", pattern_is_jit },
+    { "find", Lutf8_find },
+    { "find_offsets", Lutf8_find_offsets },
+    { "match", Lutf8_match },
+    { "gmatch", Lutf8_gmatch },
+    { "gsub", Lutf8_gsub },
+    { NULL, NULL }
+  };
+  luaL_newmetatable(L, UTF8_PATTERN);
+  luaL_setfuncs(L, methods, 0);
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -2, "__index");
+  lua_pop(L, 1);
+
   luaL_Reg libs[] = {
 #define ENTRY(name) { #name, Lutf8_##name }
     ENTRY(offset),
@@ -1979,11 +2172,12 @@ int luaopen_utf8extra (lua_State *L) {
     ENTRY(widthindex),
     ENTRY(ncasecmp),
     ENTRY(find),
+    ENTRY(compile),
     ENTRY(find_offsets),
     ENTRY(gmatch),
     ENTRY(gsub),
     ENTRY(match),
-    ENTRY(isvalid),
+    { "isvalid", utf8_isvalid_lua },
     ENTRY(invalidoffset),
     ENTRY(clean),
     ENTRY(isnfc),

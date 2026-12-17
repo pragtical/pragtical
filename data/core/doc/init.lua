@@ -820,7 +820,10 @@ function Doc:clear_cache(l, n, keep_graphemes)
     local lines = l + n
     for ln=l-1, lines do
       local line = ln + 1
-      if cache[line] and not (keep_graphemes and name == "graphemes"
+      if keep_graphemes and name == "col_x" and cache[line] and cache[line].blocks then
+        -- Recheck syntax fonts but retain measurements of unchanged text.
+        cache[line] = { blocks = cache[line].blocks }
+      elseif cache[line] and not (keep_graphemes and name == "graphemes"
         and cache[line].text == self:get_utf8_line(line)) then
         cache[line] = nil
       end
@@ -829,6 +832,19 @@ function Doc:clear_cache(l, n, keep_graphemes)
   end
 end
 
+local function clear_edit_cache(doc, line, n, col, original)
+  local entry = doc.cache.col_x and doc.cache.col_x[line]
+  local blocks = entry and entry.blocks
+  doc:clear_cache(line, n)
+  if n ~= 0 or doc.binary or not blocks or blocks.text ~= original then return end
+  -- An edit can extend the grapheme immediately before the edited column.
+  while #blocks.cols > 1 and blocks.cols[#blocks.cols] >= col do
+    local last = #blocks.cols
+    blocks.x[last], blocks.cols[last] = nil, nil
+  end
+  blocks.text = doc.lines[line]
+  doc.cache.col_x[line] = { blocks = blocks }
+end
 
 function Doc:raw_insert(line, col, text, undo_stack, time)
   local graphemes = self.cache.graphemes
@@ -840,8 +856,9 @@ function Doc:raw_insert(line, col, text, undo_stack, time)
   local len = lines and #lines[#lines] or #text
   push_undo(self, undo_stack, time, "remove",
     line, col, line + added, added == 0 and col + len or len + 1)
-  local before = self.lines[line]:sub(1, col - 1)
-  local after = self.lines[line]:sub(col)
+  local original = self.lines[line]
+  local before = original:sub(1, col - 1)
+  local after = original:sub(col)
   if lines then
     for i = 1, added do
       lines[i] = lines[i] .. "\n"
@@ -879,7 +896,7 @@ function Doc:raw_insert(line, col, text, undo_stack, time)
     graphemes = shift_grapheme_lines(graphemes, line, line, added)
   end
   self.highlighter:insert_notify(line, added)
-  self:clear_cache(line, added)
+  clear_edit_cache(self, line, added, col, original)
   if graphemes then
     if same_line then
       graphemes[line] = spans and update_grapheme_spans(spans, self.lines[line], col, col, col + len)
@@ -899,7 +916,8 @@ function Doc:raw_remove(line1, col1, line2, col2, undo_stack, time)
   push_undo(self, undo_stack, time, "insert", line1, col1, text)
 
   -- get line content before/after removed text
-  local before = self.lines[line1]:sub(1, col1 - 1)
+  local original = self.lines[line1]
+  local before = original:sub(1, col1 - 1)
   local after = self.lines[line2]:sub(col2)
 
   local line_removal = line2 - line1
@@ -968,7 +986,7 @@ function Doc:raw_remove(line1, col1, line2, col2, undo_stack, time)
     graphemes = shift_grapheme_lines(graphemes, line1, line2, -line_removal)
   end
   self.highlighter:remove_notify(line1, line_removal)
-  self:clear_cache(line1, line_removal)
+  clear_edit_cache(self, line1, line_removal, col1, original)
   if graphemes then
     if same_line then
       graphemes[line1] = spans and update_grapheme_spans(spans, self.lines[line1], col1, col2, col1)

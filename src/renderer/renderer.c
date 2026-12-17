@@ -1734,6 +1734,13 @@ int ren_font_group_get_tab_size(RenFont **fonts) {
   return fonts[0]->tab_size;
 }
 
+bool ren_font_group_has_ligatures(RenFont **fonts) {
+  for (int i = 0; i < FONT_FALLBACK_MAX && fonts[i]; ++i) {
+    if (fonts[i]->ligatures) return true;
+  }
+  return false;
+}
+
 float ren_font_group_get_size(RenFont **fonts) {
   return fonts[0]->size;
 }

@@ -317,6 +317,36 @@ test.describe("language tokenizer fixtures", function()
     )
   end)
 
+  test.test("javascript distinguishes comparisons, division, JSX and regex literals", function()
+    assert(loadfile(source_file("data/plugins/language_html.lua")))()
+    assert(loadfile(source_file("data/plugins/language_js.lua")))()
+    local line = [=[if (k<12.11&&i<n.length&&m>0){var $x=(a+b)/2;require("../../lib");}]=]
+      .. [=[let el=<Panel title="a > b">ok</Panel>,icon=<Icon size={12}/>;]=]
+      .. [=[if(ok)/^abc/.test(s);]=]
+      .. [=[return /a[()/]b\//gi.test($x-1e-3);]=]
+    for _, engine in ipairs { require "tokenizer", load_lua_tokenizer() } do
+      local syn = deep_copy(syntax.get("fixture.js"))
+      local tokens, state = tokenize_line(engine, syn, string.char(0), line)
+      test.equal(state, string.char(0))
+      local function check(text, kind)
+        local first, last = line:find(text, 1, true)
+        assert_range_type(text, tokens, first, last, kind)
+      end
+      check("if", "keyword")
+      check("12.11", "number")
+      check("length", "symbol")
+      check("$x", "symbol")
+      check("/", "operator")
+      check('"../../lib"', "string")
+      check("Panel", "function")
+      check("Icon", "function")
+      check("/^abc/", "string")
+      check([=[/a[()/]b\//gi]=], "string")
+      check("-", "operator")
+      check("1e-3", "number")
+    end
+  end)
+
   for _, sample in ipairs {
     { extension = "svg", language = "XML", plugin = "xml",
       header = '<svg xmlns="http://www.w3.org/2000/svg">' },
