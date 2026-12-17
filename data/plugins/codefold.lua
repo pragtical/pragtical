@@ -370,6 +370,7 @@ end
 ---@param folds table[]
 ---@return integer[] folded_regions
 local function match_fold_state(doc, regions, folds)
+  if not folds or #folds == 0 then return {} end
   local folded = {}
   local used = {}
   local unmatched_folds = {}
@@ -403,7 +404,7 @@ local function match_fold_state(doc, regions, folds)
     folded[#folded + 1] = idx
   end
 
-  for fold_idx, fold in ipairs(folds or {}) do
+  for fold_idx, fold in ipairs(folds) do
     if fold_idx % 500 == 0 then maybe_yield() end
     if type(fold) == "table" then
       local line = fold.line
@@ -738,21 +739,32 @@ local function previous_fold_candidate_line(doc, line, indent_size)
   return line
 end
 
+---@param regions table[]
+---@return table<integer, integer>
+local function index_regions(regions)
+  local by_start = {}
+  for idx, region in ipairs(regions) do
+    if idx % 500 == 0 then maybe_yield() end
+    by_start[region.start] = idx
+  end
+  return by_start
+end
+
 ---Detect all foldable regions in the document based on indentation.
 ---A fold region starts at line `s` (indent I) and continues through line `e`
 ---where line `e+1` has indent <= I (or e is the last line).
 ---@param doc core.doc
 ---@param invalidate_from? integer
 ---@param previous_regions? table[]
+---@param region_index? table<integer, integer>
 ---@return table[] regions
-local function detect_fold_regions(doc, invalidate_from, previous_regions)
+local function detect_fold_regions(doc, invalidate_from, previous_regions, region_index)
   local _, indent_size = doc:get_indent_info()
   local regions = {}
   local line_count = #doc.lines
   local indents = not invalidate_from and build_effective_indents(doc, indent_size)
   local indent_cache = {}
   local previous_by_start = {}
-  local invalidated_line = invalidate_from
 
   local start_line = 1
   local stop_line = line_count
@@ -767,9 +779,7 @@ local function detect_fold_regions(doc, invalidate_from, previous_regions)
     for idx = 1, prefix_count do
       regions[#regions + 1] = previous_regions[idx]
     end
-    for idx, region in ipairs(previous_regions) do
-      previous_by_start[region.start] = idx
-    end
+    previous_by_start = region_index or index_regions(previous_regions)
   end
 
   local function get_indent(line)
@@ -827,9 +837,7 @@ local function detect_fold_regions(doc, invalidate_from, previous_regions)
       end
       local previous_idx = previous_by_start[region.start]
       local previous = previous_idx and previous_regions[previous_idx]
-      if previous and same_region(region, previous)
-        and (not invalidated_line or region.start > invalidated_line)
-      then
+      if previous and region.start > invalidate_from and same_region(region, previous) then
         for idx = previous_idx, #previous_regions do
           regions[#regions + 1] = previous_regions[idx]
         end
@@ -858,25 +866,15 @@ end
 ---------------------------------------------------------------------
 
 ---@param self core.docview
----@param regions table[]
-local function set_regions(self, regions)
-  self.cf_regions = regions or {}
-  self.cf_region_by_start = {}
-  for idx, region in ipairs(self.cf_regions) do
-    if idx % 500 == 0 then maybe_yield() end
-    self.cf_region_by_start[region.start] = idx
-  end
-end
-
----@param self core.docview
 ---@param folded integer[]
 local function set_folded_regions(self, folded)
-  self.cf_folded_regions = folded or {}
-  self.cf_folded_region_set = {}
-  for idx, region_idx in ipairs(self.cf_folded_regions) do
+  local folded_set = {}
+  for idx, region_idx in ipairs(folded) do
     if idx % 500 == 0 then maybe_yield() end
-    self.cf_folded_region_set[region_idx] = true
+    folded_set[region_idx] = true
   end
+  self.cf_folded_regions = folded
+  self.cf_folded_region_set = folded_set
 end
 
 ---@param regions table[]
@@ -971,7 +969,7 @@ local function shift_regions_after(self, line, line_delta)
     end
   end
   if shifted then
-    set_regions(self, self.cf_regions)
+    self.cf_region_by_start = index_regions(self.cf_regions)
   end
   self.cf_mapping_dirty = #self.cf_folded_regions > 0
 end
@@ -994,23 +992,23 @@ end
 ---@param self core.docview
 ---@param regions table[]
 local function apply_detected_regions(self, regions)
+  -- Drawing can run between yields. Keep the old regions and their indexes
+  -- available until the new ones are complete.
+  local by_start = index_regions(regions)
   local previous_folds = self.cf_reload_folds or make_state_folds(
     self.doc,
     self.cf_regions or {},
     self.cf_folded_regions or {}
   )
-  self.cf_reload_folds = nil
   local previous_signature = self.cf_visibility_signature
     or folded_visibility_signature(
       self.cf_regions or {},
       self.cf_folded_regions or {}
     )
   local should_resave = false
-  set_regions(self, regions)
 
   if not self.cf_state_loaded then
     local saved_folds = load_fold_state(self.doc)
-    self.cf_state_loaded = true
     if saved_folds then
       set_folded_regions(self, match_fold_state(self.doc, regions, saved_folds))
       should_resave = true
@@ -1027,6 +1025,11 @@ local function apply_detected_regions(self, regions)
     set_folded_regions(self, match_fold_state(self.doc, regions, previous_folds))
     should_resave = #previous_folds > 0
   end
+
+  self.cf_regions = regions
+  self.cf_region_by_start = by_start
+  self.cf_state_loaded = true
+  self.cf_reload_folds = nil
 
   local new_signature = folded_visibility_signature(
     self.cf_regions or {},
@@ -1086,10 +1089,10 @@ local function recalculate(self)
   replace_recalculation_thread(self)
 
   self.cf_thread_id = core.add_thread(function()
-    apply_detected_regions(
-      self,
-      detect_fold_regions(self.doc, self.cf_invalidated_from, self.cf_regions)
+    local regions = detect_fold_regions(
+      self.doc, self.cf_invalidated_from, self.cf_regions, self.cf_region_by_start
     )
+    apply_detected_regions(self, regions)
     self.cf_thread_id = nil
     self.cf_invalidated = false
     self.cf_invalidated_at = nil
@@ -1101,7 +1104,8 @@ end
 ---Initialize fold state for a DocView.
 ---@param self core.docview
 local function init_fold_state(self)
-  set_regions(self, {})
+  self.cf_regions = {}
+  self.cf_region_by_start = {}
   set_folded_regions(self, {})
   self.cf_hidden_lines = nil
   self.cf_fold_map = {}
@@ -1155,13 +1159,7 @@ end
 ---@param region_idx integer
 ---@return boolean
 local function is_folded(self, region_idx)
-  if self.cf_folded_region_set and self.cf_folded_region_set[region_idx] then
-    return true
-  end
-  for _, idx in ipairs(self.cf_folded_regions or {}) do
-    if idx == region_idx then return true end
-  end
-  return false
+  return self.cf_folded_region_set[region_idx] == true
 end
 
 ---Find the fold region that starts at a given real line.
@@ -1169,13 +1167,7 @@ end
 ---@param line integer
 ---@return integer? region_idx
 local function region_at_line(self, line)
-  if self.cf_region_by_start and self.cf_region_by_start[line] then
-    return self.cf_region_by_start[line]
-  end
-  for idx, region in ipairs(self.cf_regions or {}) do
-    if region.start == line then return idx end
-  end
-  return nil
+  return self.cf_region_by_start and self.cf_region_by_start[line]
 end
 
 ---Find the innermost fold region that contains a given real line
