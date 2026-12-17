@@ -74,6 +74,15 @@ typedef struct {
 
 typedef bool (*utf8_pattern_offset_writer_t)(void* ctx, int64_t offset);
 
+/* Compiled subset of anchored Lua patterns. Pass ASCII subjects only.
+ * Free the compiled pattern with free(). NULL requests the full matcher. */
+typedef struct utf8_ascii_atom utf8_ascii_atom;
+utf8_ascii_atom *Lutf8_compile_ascii(const char *pattern, size_t len);
+bool Lutf8_match_ascii(
+  const utf8_ascii_atom *pattern, const char *text, size_t len, size_t offset,
+  utf8_pattern_offset_writer_t writer, void *ctx
+);
+
 // String buffer functions
 string_buffer_t string_buffer_init();
 void string_buffer_uninit(string_buffer_t* self);

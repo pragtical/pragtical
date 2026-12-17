@@ -20,13 +20,14 @@ function Highlighter:start()
   self.running = true
   core.add_thread(function()
     local views = #core.get_views_referencing_doc(self.doc)
-    local prev_line = 0
     while self.first_invalid_line <= self.max_wanted_line do
       if not self.doc then return end
-      local max = math.min(self.first_invalid_line + 40, self.max_wanted_line)
-      local line
+      -- Check the budget between lines. Long lines can also yield a resume.
+      local deadline = system.get_time() + math.min(core.co_max_time / 2, 0.002)
+      local last, line
       local retokenized_from
-      for i = self.first_invalid_line, max do
+      for i = self.first_invalid_line, self.max_wanted_line do
+        last = i
         local state = (i > 1) and self.lines[i - 1].state
         line = self.lines[i]
         if line and line.resume and (
@@ -40,34 +41,31 @@ function Highlighter:start()
           line and line.first_line == (i == 1) and line.init_state == state
           and line.text == self.doc:get_utf8_line(i) and not line.resume
         ) then
-          retokenized_from = retokenized_from or i
-          self.lines[i] = self:tokenize_line(i, state, line and line.resume)
-          if self.lines[i].resume then
-            self.first_invalid_line = i
-            goto yield
+          -- Only previously requested lines can have provisional colors on screen.
+          if line then core.redraw = true end
+          local resume = line and line.resume
+          line = self:tokenize_line(i, state, resume)
+          self.lines[i] = line
+          -- Notify plugins only on the first and last pass over a long line.
+          if not resume or not line.resume then
+            retokenized_from = retokenized_from or i
           end
+          if line.resume then break end
         elseif retokenized_from then
           self:update_notify(retokenized_from, i - retokenized_from - 1)
           retokenized_from = nil
         end
+        if system.get_time() >= deadline then break end
       end
 
-      self.first_invalid_line = max + 1
-      ::yield::
-      -- depending on installed plugins notifying can be expensive with long
-      -- lines so we perform only on first and last tokenization
-      if
-        retokenized_from and (
-          prev_line ~= retokenized_from
-          or
-          not (line and line.resume and #line.text > 200)
-        )
-      then
-        prev_line = retokenized_from
-        self:update_notify(retokenized_from, max - retokenized_from)
+      self.first_invalid_line = line.resume and last or last + 1
+      if retokenized_from then
+        self:update_notify(retokenized_from, last - retokenized_from)
       end
-      core.redraw = true
-      coroutine.yield()
+      if self.first_invalid_line > self.max_wanted_line then break end
+      coroutine.yield(0)
+      -- Threads run before event dispatch. Give queued input a turn first.
+      if system.has_pending_events() then coroutine.yield(0) end
 
       -- stop tokenizer if the doc was originally referenced by a docview
       -- but it was closed, helps when closing files that have huge lines
@@ -76,6 +74,7 @@ function Highlighter:start()
         break
       end
     end
+    core.redraw = true
     self.max_wanted_line = 0
     self.running = false
   end, self)
@@ -131,15 +130,15 @@ end
 
 
 function Highlighter:tokenize_line(idx, state, resume)
-  local res = {}
-  res.init_state = state
-  res.first_line = idx == 1
-  res.text = self.doc:get_utf8_line(idx)
-  res.tokens, res.state, res.resume = tokenizer.tokenize(
-    self.doc.syntax, res.text, state,
-    resume or (res.first_line and { first_line = true } or nil)
+  local text = self.doc:get_utf8_line(idx)
+  local tokens, next_state, next_resume = tokenizer.tokenize(
+    self.doc.syntax, text, state,
+    resume or (idx == 1 and { first_line = true } or nil)
   )
-  return res
+  return {
+    init_state = state, first_line = idx == 1, text = text,
+    tokens = tokens, state = next_state, resume = next_resume
+  }
 end
 
 

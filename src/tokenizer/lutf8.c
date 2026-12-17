@@ -893,20 +893,13 @@ static int pattern_matchbracketclass(
   return !sig;
 }
 
-static int pattern_singlematch(
+static int pattern_match_char(
   MatchState *ms,
-  const char *s,
+  utfint ch,
   const char *p,
   const char *ep
 ) {
-  if (s >= ms->src_end)
-    return 0;
-
-  utfint ch = 0, pch = 0;
-  if (!utf8_safe_decode(s, &ch)) {
-    ms->errmsg = "invalid UTF-8 in string";
-    return 0;
-  }
+  utfint pch = 0;
   p = utf8_safe_decode(p, &pch);
   if (!p) {
     ms->errmsg = "invalid UTF-8 in pattern";
@@ -923,6 +916,143 @@ static int pattern_singlematch(
     case '[': return pattern_matchbracketclass(ms, ch, p - 1, ep - 1);
     default: return pch == ch;
   }
+}
+
+static int pattern_singlematch(
+  MatchState *ms,
+  const char *s,
+  const char *p,
+  const char *ep
+) {
+  if (s >= ms->src_end) return 0;
+  utfint ch = 0;
+  if (!utf8_safe_decode(s, &ch)) {
+    ms->errmsg = "invalid UTF-8 in string";
+    return 0;
+  }
+  return pattern_match_char(ms, ch, p, ep);
+}
+
+/* Use the same class parser and Unicode categories as pattern_match, but
+ * resolve membership once when the tokenizer imports the syntax. */
+struct utf8_ascii_atom {
+  unsigned char bits[16];
+  char op;  /* 1, ?, *, +, ( for a position capture, f for a frontier */
+  bool backtrack;
+};
+
+utf8_ascii_atom *Lutf8_compile_ascii(const char *pattern, size_t len) {
+  utf8_ascii_atom atoms[MAXCCALLS];
+  size_t count = 0, captures = 0;
+  MatchState ms = { .p_end = pattern + len };
+  for (size_t i = 0; i < len; i++) {
+    if ((unsigned char) pattern[i] >= 128) return NULL;
+  }
+
+  for (const char *p = pattern; p < ms.p_end;) {
+    if (count + 1 >= MAXCCALLS) return NULL;
+    utf8_ascii_atom *atom = &atoms[count++];
+    memset(atom, 0, sizeof(*atom));
+    if ((*p == '(' || *p == '%') && p + 1 == ms.p_end) return NULL;
+    if (*p == '(') {
+      if (p[1] != ')' || ++captures > LUA_MAXCAPTURES) return NULL;
+      atom->op = '(';
+      p += 2;
+      continue;
+    }
+    if (*p == ')' || (*p == '$' && p + 1 == ms.p_end)) return NULL;
+    if (*p == '%' && (p[1] == 'b' || (p[1] >= '0' && p[1] <= '9'))) return NULL;
+    bool frontier = *p == '%' && p[1] == 'f';
+    if (frontier) {
+      p += 2;
+      if (p == ms.p_end || *p != '[') return NULL;
+    }
+    const char *end = classend(&ms, p);
+    if (!end) return NULL;
+    if (*p == '[' || *p == '%' || *p == '.') {
+      for (int c = 0; c < 128; c++) {
+        if (pattern_match_char(&ms, c, p, end))
+          atom->bits[c / 8] |= 1u << (c % 8);
+      }
+    } else {
+      unsigned char c = (unsigned char) *p;
+      atom->bits[c / 8] |= 1u << (c % 8);
+    }
+    p = end;
+    atom->op = frontier ? 'f' : '1';
+    if (!frontier && p < ms.p_end) {
+      if (*p == '-') return NULL;  /* non-greedy */
+      if (*p == '?' || *p == '*' || *p == '+') atom->op = *p++;
+    }
+  }
+
+  /* A greedy run can only need to give back a byte if a following
+   * atom accepts it. Include all intervening optional atoms. */
+  unsigned char following[16] = {0};
+  for (size_t i = count; i > 0; i--) {
+    utf8_ascii_atom *a = &atoms[i - 1];
+    if (a->op == '(') continue;
+    for (size_t j = 0; j < sizeof(following); j++) {
+      if (following[j] & a->bits[j]) a->backtrack = true;
+      if (a->op == '?' || a->op == '*') following[j] |= a->bits[j];
+      else following[j] = a->bits[j];
+    }
+  }
+  memset(&atoms[count++], 0, sizeof(*atoms));
+  utf8_ascii_atom *result = malloc(count * sizeof(*atoms));
+  if (result) memcpy(result, atoms, count * sizeof(*atoms));
+  return result;
+}
+
+static bool ascii_accepts(const utf8_ascii_atom *atom, unsigned char c) {
+  assert(c < 128);
+  return (atom->bits[c / 8] & (1u << (c % 8))) != 0;
+}
+
+static const char *match_ascii_atoms(
+  const utf8_ascii_atom *a, const char *text, const char *s, const char *end,
+  size_t *captures
+) {
+  for (; a->op; a++) {
+    if (a->op == '(') {
+      *captures++ = (size_t) (s - text) + 1;
+    } else if (a->op == 'f') {
+      if (ascii_accepts(a, s > text ? s[-1] : 0) ||
+          !ascii_accepts(a, s < end ? *s : 0)) return NULL;
+    } else if (s < end && ascii_accepts(a, *s)) {
+      s++;
+      if (a->op == '1') continue;
+      const char *min = a->op == '+' ? s : s - 1;
+      if (a->op != '?') {
+        while (s < end && ascii_accepts(a, *s)) s++;
+      }
+      if (a->backtrack) {
+        while (s > min) {
+          const char *match = match_ascii_atoms(a + 1, text, s, end, captures);
+          if (match) return match;
+          s--;
+        }
+      }
+    } else if (a->op != '?' && a->op != '*') {
+      return NULL;
+    }
+  }
+  *captures = 0;
+  return s;
+}
+
+bool Lutf8_match_ascii(
+  const utf8_ascii_atom *pattern, const char *text, size_t len, size_t offset,
+  utf8_pattern_offset_writer_t writer, void *ctx
+) {
+  if (!offset || offset > len + 1) return false;
+  size_t captures[LUA_MAXCAPTURES + 1];
+  const char *end = match_ascii_atoms(pattern, text, text + (offset - 1), text + len, captures);
+  if (!end || !writer(ctx, offset) || !writer(ctx, end - text)) return false;
+  for (int i = 0; captures[i]; i++) {
+    if (!writer(ctx, captures[i])) return false;
+  }
+  return true;
 }
 
 static const char *pattern_matchbalance(MatchState *ms, const char *s, const char **p) {
