@@ -139,6 +139,7 @@ test.describe("search_ui interaction", function()
   end)
 
   test.after_each(function(context)
+    if context.pattern then command.perform("search-replace:toggle-pattern") end
     ui:hide()
     for i, input in ipairs(inputs) do input:set_text(context.texts[i]) end
     local node = core.root_view.root_node:get_node_for_view(context.view)
@@ -153,11 +154,7 @@ test.describe("search_ui interaction", function()
     core.next_active_view = context.next_active_view
   end)
 
-  test.test("counts only the latest query and tracks navigation", function(context)
-    context.doc:insert(1, 1, "sql SQLite SQLITE\nother\nsqlite")
-    context.doc:set_selection(1, 1)
-    inputs[1]:set_text("sql")
-    inputs[1]:set_text("SQLITE")
+  local function wait_for_results()
     local status
     for _, child in ipairs(ui.childs) do
       if child.label == "Searching..." then status = child end
@@ -167,11 +164,33 @@ test.describe("search_ui interaction", function()
     while status.label:match("%.%.%.$") and system.get_time() < deadline do
       coroutine.yield(0.001)
     end
+    return status
+  end
+
+  test.test("counts only the latest query and tracks navigation", function(context)
+    context.doc:insert(1, 1, "sql SQLite SQLITE\nother\nsqlite")
+    context.doc:set_selection(1, 1)
+    inputs[1]:set_text("sql")
+    inputs[1]:set_text("SQLITE")
+    local status = wait_for_results()
     test.equal(status.label, "Result: 1 of 3")
     test.ok(command.perform("search-replace:next"))
     test.equal(status.label, "Result: 2 of 3")
     test.ok(command.perform("search-replace:next"))
     test.equal(status.label, "Result: 3 of 3")
+  end)
+
+  test.test("counts and replaces Unicode Lua pattern captures", function(context)
+    context.doc:insert(1, 1, "😀 ÁÉ aba ΩΨ")
+    context.doc:set_selection(1, 1)
+    context.pattern = command.perform("search-replace:toggle-pattern")
+    test.ok(context.pattern)
+    inputs[1]:set_text("(%u+)")
+    test.equal(wait_for_results().label, "Result: 1 of 2")
+    test.equal(context.doc:get_selection_text(), "ÁÉ")
+    inputs[2]:set_text("<%1>")
+    test.ok(command.perform("search-replace:perform-replace"))
+    test.equal(context.doc.lines[1], "😀 <ÁÉ> aba <ΩΨ>\n")
   end)
 
   for _, position in ipairs { "top", "bottom", "right" } do

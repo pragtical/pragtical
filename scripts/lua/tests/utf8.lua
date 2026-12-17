@@ -6,6 +6,7 @@ test.describe("string utf8 wrappers", function()
       ubyte = "byte",
       uchar = "char",
       ufind = "find",
+      ufind_offsets = "find_offsets",
       ugmatch = "gmatch",
       ugsub = "gsub",
       ulen = "len",
@@ -37,6 +38,32 @@ test.describe("string utf8 wrappers", function()
     for string_name, utf8_name in pairs(aliases) do
       test.type(string[string_name], "function", "missing string." .. string_name)
       test.equal(string[string_name], utf8extra[utf8_name])
+    end
+  end)
+
+  test.test("finds UTF-8 patterns using inclusive byte offsets", function()
+    local s = "😀 ÁÉ aba ΩΨ"
+    test.same({s:ufind("(%u+)")}, {3, 4, "ÁÉ"})
+    test.same({s:ufind_offsets("()(%u+)()")}, {6, 9})
+    test.same({s:ufind_offsets("%u+", 10)}, {15, 18})
+    test.same({s:ufind_offsets("^%u+", -4)}, {15, 18})
+    test.same({s:ufind_offsets("$")}, {19, 18})
+    test.same({string.ufind_offsets("é.a", ".", 1, true)}, {3, 3})
+    test.is_nil(s:ufind_offsets("%u+", 1, true))
+    test.error(function() s:ufind_offsets(".", 2) end, "continuation byte")
+    test.error(function() s:ufind_offsets("[") end, "malformed pattern")
+    for _, op in ipairs { "?", "*", "-" } do
+      test.same({s:ufind_offsets("x" .. op .. "%u+")}, {6, 9})
+    end
+  end)
+
+  test.test("matches ASCII classes like the Unicode matcher", function()
+    for class in ("acdglpstuwxzACDGLPSTUWXZ"):gmatch(".") do
+      local pattern = "%" .. class
+      for i = 0, 127 do
+        local s = string.char(i)
+        test.equal(s:ufind_offsets(pattern), (s:ufind(pattern)))
+      end
     end
   end)
 

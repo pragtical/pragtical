@@ -1973,7 +1973,7 @@ static bool tokenizer_find_text(
         const TokenizerString *code = anchored ? &pattern->anchored_code[part] : &pattern->code[part];
         found = Lutf8_find_byte_offsets(
           text->text, text->byte_len, code->data, code->len,
-          tokenizer_text_byte_at(text, next),
+          tokenizer_text_byte_at(text, next), false,
           tokenizer_find_results_push_int64, scratch, NULL
         );
       } else {

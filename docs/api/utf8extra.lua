@@ -22,6 +22,16 @@ function utf8extra.byte(s, i, j) end
 ---@return ... captured
 function utf8extra.find(s, pattern, init, plain) end
 
+---Search with UTF-8 Lua patterns and return only the full match's inclusive
+---byte offsets. An empty match ends one byte before it starts.
+---@param s string
+---@param pattern string
+---@param init? integer One-based byte position at a character boundary. Negative positions count from the end.
+---@param plain? boolean Search literally when true.
+---@return integer? first First byte of the match, or nil if absent.
+---@return integer? last Last byte of the match.
+function utf8extra.find_offsets(s, pattern, init, plain) end
+
 ---UTF-8 equivalent of string.gmatch
 ---@param s string
 ---@param pattern string

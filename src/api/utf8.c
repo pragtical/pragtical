@@ -35,6 +35,7 @@
 #include <stdlib.h>
 
 #include "grapheme.h"
+#include "../tokenizer/lutf8_match.h"
 #include "../unidata.h"
 
 /* UTF-8 string operations */
@@ -1577,6 +1578,40 @@ static int find_aux (lua_State *L, int find) {
 }
 
 static int Lutf8_find (lua_State *L) { return find_aux(L, 1); }
+
+typedef struct {
+  lua_Integer offsets[2];
+  int count;
+} MatchOffsets;
+
+static bool store_match_offset(void *ctx, int64_t offset) {
+  MatchOffsets *match = ctx;
+  /* Ignore position captures after the two offsets of the full match. */
+  if (match->count < 2) match->offsets[match->count++] = (lua_Integer)offset;
+  return true;
+}
+
+static int Lutf8_find_offsets(lua_State *L) {
+  size_t len, plen;
+  const char *s = luaL_checklstring(L, 1, &len);
+  const char *p = luaL_checklstring(L, 2, &plen);
+  lua_Integer pos = byte_relat(luaL_optinteger(L, 3, 1), len);
+  if (pos < 1) pos = 1;
+  if ((size_t)pos <= len)
+    luaL_argcheck(L, !iscont(s + pos - 1), 3, "initial position is a continuation byte");
+  MatchOffsets match = {0};
+  const char *err = NULL;
+  if (Lutf8_find_byte_offsets(s, len, p, plen, (size_t)pos, lua_toboolean(L, 4),
+                              store_match_offset, &match, &err)) {
+    lua_pushinteger(L, match.offsets[0]);
+    lua_pushinteger(L, match.offsets[1]);
+    return 2;
+  }
+  if (err) return luaL_error(L, "%s", err);
+  lua_pushnil(L);
+  return 1;
+}
+
 static int Lutf8_match (lua_State *L) { return find_aux(L, 0); }
 
 static int gmatch_aux (lua_State *L) {
@@ -1944,6 +1979,7 @@ int luaopen_utf8extra (lua_State *L) {
     ENTRY(widthindex),
     ENTRY(ncasecmp),
     ENTRY(find),
+    ENTRY(find_offsets),
     ENTRY(gmatch),
     ENTRY(gsub),
     ENTRY(match),

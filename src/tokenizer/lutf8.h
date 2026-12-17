@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include "lutf8_match.h"
 
 #ifndef utfint
   #define utfint utfint
@@ -72,8 +73,6 @@ typedef struct {
   utf8_pattern_result_t val;
 } utf8_pattern_result_result_t;
 
-typedef bool (*utf8_pattern_offset_writer_t)(void* ctx, int64_t offset);
-
 /* Compiled subset of anchored Lua patterns. Pass ASCII subjects only.
  * Free the compiled pattern with free(). NULL requests the full matcher. */
 typedef struct utf8_ascii_atom utf8_ascii_atom;
@@ -142,13 +141,6 @@ bool Lutf8_find_noalloc_from_byte(
   const char* s, size_t len,
   const char* pattern, size_t pattern_len,
   size_t byte_offset, bool plain, bool find,
-  utf8_pattern_offset_writer_t writer, void* writer_ctx,
-  const char** errmsg
-);
-/* Tokenizer interface: byte offsets in and out, preserving the full subject. */
-bool Lutf8_find_byte_offsets(
-  const char* s, size_t len,
-  const char* pattern, size_t pattern_len, size_t byte_offset,
   utf8_pattern_offset_writer_t writer, void* writer_ctx,
   const char** errmsg
 );

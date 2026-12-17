@@ -796,6 +796,28 @@ static const char *classend(MatchState *ms, const char *p) {
 
 static int match_class (utfint c, utfint cl) {
   int res;
+  /* Avoid three Unicode table searches per ASCII class test. */
+  if (c < 128 && cl < 128) {
+    bool upper = cl >= 'A' && cl <= 'Z';
+    bool alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    bool digit = c >= '0' && c <= '9';
+    switch (upper ? cl + ('a' - 'A') : cl) {
+      case 'a': res = alpha; break;
+      case 'c': res = c < 32 || c == 127; break;
+      case 'd': res = digit; break;
+      case 'g': res = c > 32 && c < 127; break;
+      case 'l': res = c >= 'a' && c <= 'z'; break;
+      case 'p': res = c > 32 && c < 127 && !alpha && !digit; break;
+      case 's': res = c == ' ' || (c >= '\t' && c <= '\r'); break;
+      case 't': res = 0; break;  /* combining characters */
+      case 'u': res = c >= 'A' && c <= 'Z'; break;
+      case 'w': res = alpha || digit; break;
+      case 'x': res = digit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); break;
+      case 'z': res = c == 0; break;
+      default: return cl == c;
+    }
+    return upper ? !res : res;
+  }
   switch (utf8_tolower(cl)) {
 #define X(cls, name) case cls: res = utf8_is##name(c); break;
     utf8_categories(X)
@@ -1575,6 +1597,9 @@ static bool Lutf8_find_from_byte(
   ms.byte_offsets = byte_offsets;
   int anchor = (*p == '^');
   if (anchor) p++;
+  /* A required leading ASCII literal can only occur at a UTF-8 boundary. */
+  bool literal = !anchor && ep - p > 1 && (unsigned char)*p < 128 &&
+    !strchr(SPECIALS ")", *p) && !strchr("*?-", p[1]);
   ms.matchdepth = MAXCCALLS;
   ms.src_init = s;
   ms.src_end = es;
@@ -1582,6 +1607,10 @@ static bool Lutf8_find_from_byte(
 
   do {
     const char *res;
+    if (literal) {
+      init = memchr(init, *p, es - init);
+      if (!init) break;
+    }
     ms.level = 0;
     ms.errmsg = NULL;
     res = pattern_match(&ms, init, p);
@@ -1626,12 +1655,12 @@ bool Lutf8_find_noalloc_from_byte(
 
 bool Lutf8_find_byte_offsets(
   const char* s, size_t len,
-  const char* pattern, size_t pattern_len, size_t byte_offset,
+  const char* pattern, size_t pattern_len, size_t byte_offset, bool plain,
   utf8_pattern_offset_writer_t writer, void* writer_ctx,
   const char** errmsg
 ) {
   return Lutf8_find_from_byte(s, len, pattern, pattern_len, byte_offset,
-    false, true, writer, writer_ctx, errmsg, true);
+    plain, true, writer, writer_ctx, errmsg, true);
 }
 
 utf8_pattern_result_result_t Lutf8_match(

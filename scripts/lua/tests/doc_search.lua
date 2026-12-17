@@ -12,6 +12,16 @@ local function make_doc(lines)
 end
 
 test.describe("core.doc.search", function()
+  test.test("matches Unicode words and navigates by byte column", function()
+    local doc = make_doc({ "éA ÀÉ B界\n" })
+    local opt = { pattern = true, whole_word = true }
+    test.same({search.find(doc, 1, 1, "%u+", opt)}, {1, 5, 1, 9})
+    opt.reverse = true
+    test.same({search.find(doc, 1, #doc.lines[1], "%u+", opt)}, {1, 5, 1, 9})
+    doc.binary, doc.clean_lines = true, {}
+    test.same({search.find(doc, 1, 1, ".", { pattern = true })}, {1, 1, 1, 2})
+  end)
+
   test.test("finds unicode case-insensitive plain matches forward", function()
     local doc = make_doc({
       "Мы мы МЫ МЫ\n",
