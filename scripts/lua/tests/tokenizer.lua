@@ -125,6 +125,20 @@ test.describe("tokenizer", function()
     })
   end)
 
+  test.test("greedy classes backtrack across optional atoms and position captures", function()
+    local native = require "tokenizer"
+    local syntax = { patterns = {
+      { pattern = "%f[%a]%a+()_?()end%f[%W]", type = { "symbol", "operator", "keyword" } }
+    }, symbols = {} }
+    test.same(native.tokenize(syntax, "weekend"), { "symbol", "week", "keyword", "end" })
+    test.same(native.tokenize(syntax, "week_end!"),
+      { "symbol", "week", "operator", "_", "keyword", "end", "normal", "!" })
+    test.equal(native.get_syntax_stats(syntax).fallback_match_calls, 0)
+    test.same(native.tokenize(syntax, "café_end"),
+      { "symbol", "café", "operator", "_", "keyword", "end" })
+    test.ok(native.get_syntax_stats(syntax).fallback_match_calls > 0)
+  end)
+
   test.test("tokenizes common language pattern shapes with native fast paths", function()
     local syntax = {
       patterns = {

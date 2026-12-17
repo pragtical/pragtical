@@ -75,6 +75,24 @@ for _, native in ipairs { false, true } do
       end)
     end
 
+    test.test("edits between batches correct a provisional highlight", function(context)
+      local doc = context.doc
+      doc.syntax = { patterns = {
+        { pattern = { "/%*", "%*/" }, type = "comment" },
+        { pattern = "%a+", type = "symbol" },
+      }, symbols = {} }
+      local highlighter = doc.highlighter
+      test.equal(highlighter:get_line(3).tokens[1], "symbol")
+      core.co_max_time = 0 -- yield after the first short line
+      assert(coroutine.resume(context.threads[1]))
+      test.equal(highlighter.first_invalid_line, 2)
+      doc:insert(1, 1, "/*")
+      core.co_max_time = context.max_time
+      drain(context)
+      test.equal(highlighter:get_line(3).tokens[1], "comment")
+      test.equal(highlighter.first_invalid_line, 4)
+    end)
+
     test.test("background discards a moved first-line resume", function(context)
       local doc = context.doc
       local highlighter = doc.highlighter
