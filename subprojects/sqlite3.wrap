@@ -1,0 +1,9 @@
+[wrap-file]
+directory = sqlite-amalgamation-3550000
+source_url = https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip
+source_filename = sqlite-amalgamation-3550000.zip
+source_hash = c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782
+patch_directory = sqlite3
+
+[provide]
+sqlite3 = sqlite3_dep

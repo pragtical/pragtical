@@ -494,11 +494,15 @@ endif
 
 install_data('licenses/licenses.md', install_dir : pragtical_docdir)
 
+excluded_apis = get_option('net') ? [] : ['net.lua']
+if not get_option('sqlite3')
+    excluded_apis += 'db.lua'
+endif
 install_subdir(
     'docs/api',
     install_dir : pragtical_datadir,
     strip_directory : true,
-    exclude_files : get_option('net') ? [] : ['net.lua']
+    exclude_files : excluded_apis
 )
 
 install_subdir(
