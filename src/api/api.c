@@ -15,6 +15,10 @@ int luaopen_canvas(lua_State* L);
 int luaopen_tokenizer(lua_State *L);
 int luaopen_audio(lua_State *L);
 
+#ifdef PRAGTICAL_SQLITE3
+int luaopen_db(lua_State *L);
+#endif
+
 #ifdef PRAGTICAL_NET
   int luaopen_net(lua_State* L);
   #define LUA_NET { "net",  luaopen_net  },
@@ -65,6 +69,9 @@ static const luaL_Reg libs[] = {
   { "canvas",     luaopen_canvas     },
   { "tokenizer",  luaopen_tokenizer  },
   { "audio",      luaopen_audio      },
+#ifdef PRAGTICAL_SQLITE3
+  { "db",         luaopen_db         },
+#endif
   LUA_NET
   LUA_REPL
   LUA53_COMPATIBILITY
@@ -75,6 +82,8 @@ static const luaL_Reg libs[] = {
 #undef LUABIT_COMPATIBILITY
 
 void api_load_libs(lua_State *L) {
-  for (int i = 0; libs[i].name; i++)
+  for (int i = 0; libs[i].name; i++) {
     luaL_requiref(L, libs[i].name, libs[i].func, 1);
+    lua_pop(L, 1);  // Keep the worker's argument list intact.
+  }
 }

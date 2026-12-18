@@ -27,6 +27,7 @@ C API in the namespaces that follow:
 * [dirmonitor](api/dirmonitor.lua)
 * [encoding](api/encoding.lua)
 * [shmem](api/shmem.lua)
+* [db](api/db.lua)
 * [thread](api/thread.lua)
 * [canvas](api/canvas.lua)
 * [audio](api/audio.lua)

@@ -15,3 +15,4 @@ option('msvc_pgo', type : 'combo', value : 'off', choices : ['off', 'generate', 
 option('export_all_symbols', type : 'boolean', value : false, description: 'Export all executable symbols for LuaJIT FFI access on Linux')
 option('repl_history', type : 'boolean', value : true, description: 'Enable history and completion support on REPL')
 option('net', type : 'boolean', value : true, description: 'Enable networking support using SDL3_net and mbedtls')
+option('sqlite3', type : 'boolean', value : true, description: 'Enable the db Lua API using SQLite 3')

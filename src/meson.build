@@ -219,6 +219,19 @@ if get_option('repl_history')
     pragtical_cargs += '-DPRAGTICAL_REPL_HISTORY'
 endif
 
+if get_option('sqlite3')
+    sqlite3_dep = disabler()
+    if get_option('wrap_mode') != 'forcefallback' and 'sqlite3' not in get_option('force_fallback_for')
+        sqlite3_dep = dependency('sqlite3', version: '>=3.8.7', required: false, allow_fallback: false)
+    endif
+    if not sqlite3_dep.found()
+        sqlite3_dep = subproject('sqlite3', default_options: default_fallback_options).get_variable('sqlite3_dep')
+    endif
+    pragtical_deps += sqlite3_dep
+    pragtical_sources += 'api/db.c'
+    pragtical_cargs += '-DPRAGTICAL_SQLITE3'
+endif
+
 # enable networking support
 if get_option('net')
     pragtical_deps += dependency('SDL3_net', 'sdl3-net', fallback: ['sdl3_net', 'sdl3_net_dep'],
