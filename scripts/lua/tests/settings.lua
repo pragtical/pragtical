@@ -91,6 +91,44 @@ test.describe("setting resets", function()
     return widget, view
   end
 
+  test.it("persists custom flags and returns independent saved values", function()
+    local path = "plugins.settings_reset.sidebar"
+    local data = { widths = { 200 } }
+    test.ok(settings.set(path .. ".layout", data))
+    test.ok(settings.set(path .. ".visible", false))
+    test.equal(settings.get(path .. ".visible", true), false)
+    local live = config.plugins.settings_reset.sidebar
+    test.equal(live.visible, false)
+    data.widths[1] = 300
+    test.equal(live.layout.widths[1], 200)
+    live.layout.widths[1] = 400
+    settings.get(path).layout.widths[1] = 500
+    test.equal(settings.get(path .. ".layout").widths[1], 200)
+
+    test.ok(settings.reset(path .. ".layout"))
+    test.is_nil(live.layout)
+    local saved = dofile(USERDIR .. "/user_settings.lua").config
+    test.same(saved.plugins.settings_reset.sidebar, { visible = false })
+    test.ok(settings.set(path .. ".visible", nil))
+    test.equal(settings.get(path .. ".visible", true), true)
+    test.same(dofile(USERDIR .. "/user_settings.lua").config, { keep = "untouched" })
+  end)
+
+  test.it("rejects invalid paths and values before changing the file", function()
+    local path = "plugins.settings_reset.flag"
+    test.ok(settings.set(path, false))
+    local cycle = {}
+    cycle.self = cycle
+    test.not_ok(settings.set(path .. "..other", true))
+    test.not_ok(settings.set(path .. ".other", true))
+    test.not_ok(settings.set(path, cycle))
+    test.not_ok(settings.set(path, { callback = function() end }))
+    test.not_ok(settings.set("line_limit", "wide"))
+    test.is_nil(settings.get("line_limit"))
+    test.equal(config.plugins.settings_reset.flag, false)
+    test.equal(dofile(USERDIR .. "/user_settings.lua").config.plugins.settings_reset.flag, false)
+  end)
+
   local cases = {
     { "number", NumberBox, 3, 8, function(w) return w:get_value() end },
     { "toggle", Toggle, false, true, function(w) return w:is_toggled() end },
@@ -461,6 +499,9 @@ test.describe("setting resets", function()
       if path == USERDIR .. "/user_settings.lua" and mode == "w" then return nil, "read-only profile" end
       return c.open(path, mode)
     end
+    local ok, err = settings.set("plugins.settings_reset.value", "changed")
+    test.not_ok(ok)
+    test.contains(err, "read-only profile")
     widget.reset_button:on_click()
     test.equal(config.plugins.settings_reset.value, "custom")
     test.equal(settings.config.plugins.settings_reset.value, "custom")
@@ -754,10 +795,15 @@ test.describe("settings search", function()
     test.not_ok(endpoint.visible)
     test.not_ok(endpoint.reset_button.visible)
     test.ok(retry.visible)
+    book.search:set_text("no matching plugin")
+    test.equal(#book.panes, 0)
+    test.ok(settings.set("plugins.search_fixture.endpoint", "synced"))
+    test.not_ok(endpoint.visible)
+    test.not_ok(endpoint.reset_button.visible)
     book.search:set_text("connection tools")
     test.ok(endpoint.visible)
     test.ok(endpoint.reset_button.visible)
-    test.equal(endpoint:get_text(), "edited")
+    test.equal(endpoint:get_text(), "synced")
     test.equal(option(book, "Connection Tools", "Endpoint Address"), endpoint)
     test.equal(#book:get_pane("Connection Tools").container.childs, count)
     test.equal(c.defaults, 1)
@@ -1302,6 +1348,63 @@ test.describe("settings", function()
     tree:set_toolbar_position(old_toolbar_position)
     config.commandview_position = old_commandview_position
     os.remove(USERDIR .. "/user_settings.lua")
+  end)
+
+  test.it("applies API edits through nested options and refreshes controls once", function()
+    local applied, default = 0, 5
+    local spec = {
+      path_prefix = "sidebar",
+      sections = { General = {
+        {
+          label = "Size", path = "size", type = "number",
+          default = function() return default end,
+          get_value = function(value) return value / 2 end,
+          set_value = function(value)
+            if value < 0 then return nil, "negative size" end
+            return value * 2
+          end,
+          on_apply = function() applied = applied + 1 end
+        }
+      } }
+    }
+    settings.add("Example", { { type = "subconfig", spec = spec } }, "test_settings")
+    local path = "plugins.test_settings.sidebar.size"
+    local view = settings.show_config("Sidebar", spec, "test_settings")
+    local other = settings.show_config("Other Sidebar", spec.sections.General,
+      { path_prefix = "plugins.test_settings.sidebar" })
+    local number = find_child(view, NumberBox)
+    local mirror = find_child(other, NumberBox)
+    test.equal(number.on_change, mirror.on_change)
+    test.equal(number.reset_button.on_click, mirror.reset_button.on_click)
+    number.textbox:set_text("15")
+    test.equal(mirror:get_value(), 15)
+    test.equal(applied, 1)
+    test.ok(settings.set(path, 20))
+    test.equal(settings.get(path), 40)
+    test.equal(config.plugins.test_settings.sidebar.size, 40)
+    test.equal(number:get_value(), 20)
+    test.equal(mirror:get_value(), 20)
+    test.ok(number.reset_button.enabled)
+    local ok, err = settings.set(path, -1)
+    test.not_ok(ok)
+    test.contains(err, "negative size")
+    test.equal(settings.get(path), 40)
+    default = 7
+    test.ok(settings.reset(path))
+    test.is_nil(settings.get(path))
+    test.equal(config.plugins.test_settings.sidebar.size, 14)
+    test.equal(number:get_value(), 7)
+    test.equal(mirror:get_value(), 7)
+    test.not_ok(number.reset_button.enabled)
+    test.not_ok(mirror.reset_button.enabled)
+    test.equal(applied, 3)
+    local root = core.root_view.root_node
+    root:get_node_for_view(other):close_view(root, other)
+    test.ok(settings.set(path, 11))
+    test.equal(number:get_value(), 11)
+    test.equal(mirror:get_value(), 7)
+    other:destroy()
+    view:destroy()
   end)
 
   test.it("shows standalone config views and persists prefixed values", function()

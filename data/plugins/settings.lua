@@ -47,6 +47,7 @@ settings.plugin_sections = {}
 settings.config = {}
 settings.default_keybindings = {}
 local default_keybinding_order = {}
+local options_by_path
 
 ---Enumeration for the different types of settings.
 ---@type table<string, integer>
@@ -155,6 +156,7 @@ settings.type = {
 ---@param plugin_name? string Optional name of plugin
 ---@param overwrite? boolean Overwrite previous section options
 function settings.add(section, options, plugin_name, overwrite)
+  options_by_path = nil
   local category = ""
   if plugin_name ~= nil then
     category = "plugins"
@@ -1167,64 +1169,34 @@ settings.add("Advanced",
   }
 )
 
----Retrieve from given config the associated value using the given path.
+---Read a dotted path, preserving an explicit false.
 ---@param conf table
 ---@param path string
----@param default any
----@return any | nil
+---@param default? any
+---@return any
 local function get_config_value(conf, path, default)
-  local sections = {};
-  for match in (path.."."):gmatch("(.-)%.") do
-    table.insert(sections, match);
+  local value = conf
+  for key in path:gmatch("[^.]+") do
+    if type(value) ~= "table" then return default end
+    value = value[key]
+    if value == nil then return default end
   end
-
-  local element = conf
-  for _, section in ipairs(sections) do
-    if type(element) == "table" and type(element[section]) ~= "nil" then
-      element = element[section]
-    else
-      return default
-    end
-  end
-
-  if type(element) == "nil" then
-    return default
-  end
-
-  return element
+  return value
 end
 
----Loops the given config table using the given path and store the value.
+---Write a dotted path without creating empty parents when clearing a value.
 ---@param conf table
 ---@param path string
 ---@param value any
 local function set_config_value(conf, path, value)
-  local sections = {};
-  for match in (path.."."):gmatch("(.-)%.") do
-    table.insert(sections, match);
-  end
-
-  local sections_count = #sections
-
-  if sections_count == 1 then
-    conf[sections[1]] = value
-    return
-  elseif type(conf[sections[1]]) ~= "table" then
-    conf[sections[1]] = {}
-  end
-
-  local element = conf
-  for idx, section in ipairs(sections) do
-    if type(element[section]) ~= "table" then
-      element[section] = {}
-      element = element[section]
-    else
-      element = element[section]
+  for key in path:gmatch("([^.]+)%.") do
+    if type(conf[key]) ~= "table" then
+      if value == nil then return end
+      conf[key] = {}
     end
-    if idx + 1 == sections_count then break end
+    conf = conf[key]
   end
-
-  element[sections[sections_count]] = value
+  conf[path:match("[^.]+$")] = value
 end
 
 ---Copy setting data without sharing mutable defaults or widget values.
@@ -1430,25 +1402,23 @@ local function load_settings()
   end
 end
 
----Save current config options into USERDIR/user_settings.lua and report errors.
----@return boolean saved Whether writing and closing the file succeeded
-local function save_settings()
+---Save current options to user_settings.lua.
+---@param quiet? boolean Let the caller report errors
+---@return boolean saved
+---@return string? error
+local function save_settings(quiet)
   local filename = USERDIR .. "/user_settings.lua"
+  local output = common.serialize({ config = settings.config },
+    { pretty = true, escape = true, sort = true })
   local fp, err = io.open(filename, "w")
   if fp then
-    local output = "{\n  [\"config\"] = "
-      .. common.serialize(
-        settings.config,
-        { pretty = true, escape = true, sort = true, initial_indent = 1 }
-      ):gsub("^%s+", "")
-      .. "\n}\n"
-    local written, write_err = fp:write("return ", output)
+    local written, write_err = fp:write("return ", output, "\n")
     local closed, close_err = fp:close()
     if written and closed then return true end
     err = write_err or close_err
   end
-  core.error("Could not save settings to %s: %s", filename, err)
-  return false
+  if not quiet then core.error("Could not save settings to %s: %s", filename, err) end
+  return false, err
 end
 
 ---Compare shortcuts independently of modifier order and macOS Alt spelling.
@@ -1626,107 +1596,104 @@ local function serialize_font_settings(value)
   return value
 end
 
----Load saved fonts into the config path or fonts_list table.
+---Plugin specs can use type names until the UI resolves them.
 ---@param option settings.option
----@param path string
----@param saved_value table
-local function merge_font_settings(option, path, saved_value)
-  local group, err = load_font_settings(saved_value)
-  option.font_error = not group or nil
-  if group then
-    set_config_value(option.fonts_list or config,
-      option.fonts_list and option.path or path, group)
-  else
-    core.error("Settings: could not load %s: %s", path, err)
+---@return integer?
+local function option_type(option)
+  if type(option.type) == "string" then return settings.type[option.type:upper()] end
+  return option.type
+end
+
+---Walk a spec using the same paths as the controls, including nested sections.
+---@param options settings.config_spec|settings.option[]
+---@param context string|table|nil
+---@param visit fun(option:settings.option, path:string)
+local function each_option(options, context, visit)
+  if options.sections then
+    for _, section in pairs(options.sections) do
+      each_option(section.options or section, context, visit)
+    end
+    return
+  end
+  for _, option in ipairs(options) do
+    if option_type(option) == settings.type.SUBCONFIG and type(option.spec) == "table" then
+      local prefix = option.spec.path_prefix
+      local nested = context
+      if type(prefix) == "string" and prefix ~= "" then
+        nested = { path_prefix = resolve_path_prefix(prefix, context) }
+      end
+      each_option(option.spec, nested, visit)
+    else
+      local path = resolve_option_path(option, context)
+      if path then visit(option, path) end
+    end
   end
 end
 
----Load the user_settings.lua stored options for a plugin into global config.
----@param plugin_name string
----@param options settings.option[]
----@param context? string|table
-local function merge_plugin_settings(plugin_name, options, context)
-  context = context or plugin_name
-
-  local function merge_option(option)
-    local otype = type(option.type) == "string" and option.type:lower() or ""
-    if option.type == settings.type.SUBCONFIG or otype == "subconfig" then
-      if type(option.spec) == "table" then
-        local subcontext = context
-        if type(option.spec.path_prefix) == "string" and option.spec.path_prefix ~= "" then
-          subcontext = {
-            path_prefix = resolve_path_prefix(option.spec.path_prefix, context)
-          }
-        end
-        merge_plugin_settings(plugin_name, option.spec, subcontext)
-      end
-    else
-      local path = resolve_option_path(option, context)
-      if type(path) == "string" then
-        local saved_value = get_config_value(settings.config, path)
-        if type(saved_value) ~= "nil" then
-          if option.type == settings.type.FONT or otype == "font" then
-            merge_font_settings(option, path, saved_value)
-          else
-            set_config_value(config, path, saved_value)
-          end
-          if option.on_apply then
-            option.on_apply(saved_value)
-          end
-        end
-      end
+---Index the resolved paths, applying saved values in registration order at startup.
+local function index_options(visit)
+  local index = {}
+  options_by_path = index
+  local function register(option, path)
+    index[path] = option
+    if visit then visit(option, path) end
+  end
+  for _, section in ipairs(settings.sections) do
+    each_option(settings.core[section], nil, register)
+  end
+  for _, section in ipairs(settings.plugin_sections) do
+    for plugin, spec in pairs(settings.plugins[section]) do
+      each_option(spec, plugin, register)
     end
   end
+end
 
-  if type(options.sections) == "table" then
-    for _, section in pairs(options.sections) do
-      local section_options = section.options or section
-      if type(section_options) == "table" then
-        for _, option in ipairs(section_options) do
-          merge_option(option)
-        end
-      end
-    end
-  else
-    for _, option in ipairs(options) do
-      merge_option(option)
+---Also support a plugin calling settings.set before its spec is registered.
+---@param path string
+---@return settings.option?
+local function find_option(path)
+  if not options_by_path then index_options() end
+  local option = options_by_path[path]
+  if option then return option end
+  local plugin = path:match("^plugins%.([^.]+)%.")
+  local conf = plugin and config.plugins[plugin]
+  if conf and conf.config_spec then
+    each_option(conf.config_spec, plugin, function(candidate, key)
+      if key == path then option = candidate end
+    end)
+  end
+  return option
+end
+
+---Apply the runtime value once. Font controls store metadata but use a font group.
+local function apply_value(option, path, value, group)
+  set_config_value(option.fonts_list or config,
+    option.fonts_list and option.path or path, group or copy_setting_value(value))
+  if group then option.font_error = nil end
+  if option.on_apply then option.on_apply(value) end
+end
+
+---Saved values have already passed through set_value.
+local function merge_option(option, path)
+  local value = get_config_value(settings.config, path)
+  if value == nil then return end
+  local group, err
+  if option_type(option) == settings.type.FONT then
+    group, err = load_font_settings(value)
+    if not group then
+      option.font_error = true
+      core.error("Settings: could not load %s: %s", path, err)
+      return
     end
   end
+  apply_value(option, path, copy_setting_value(value), group)
 end
 
 ---Merge previously saved settings without destroying the config table.
 local function merge_settings()
   if type(settings.config) ~= "table" then return end
-
-  -- merge core settings
-  for _, section in ipairs(settings.sections) do
-    local options = settings.core[section]
-    for _, option in ipairs(options) do
-      if type(option.path) == "string" then
-        local saved_value = get_config_value(settings.config, option.path)
-        if type(saved_value) ~= "nil" then
-          local otype = type(option.type) == "string" and option.type:lower() or ""
-          if option.type == settings.type.FONT or otype == "font" then
-            merge_font_settings(option, option.path, saved_value)
-          else
-            set_config_value(config, option.path, saved_value)
-          end
-          if option.on_apply then
-            option.on_apply(saved_value)
-          end
-        end
-      end
-    end
-  end
-
-  -- merge plugin settings
   table.sort(settings.plugin_sections)
-  for _, section in ipairs(settings.plugin_sections) do
-    local plugins = settings.plugins[section]
-    for plugin_name, options in pairs(plugins) do
-      merge_plugin_settings(plugin_name, options)
-    end
-  end
+  index_options(merge_option)
 
   -- apply custom keybindings
   if settings.config.custom_keybindings then
@@ -1734,6 +1701,161 @@ local function merge_settings()
       apply_keybinding(cmd, bindings, true)
     end
   end
+end
+
+-- The API accepts the same edit values as the corresponding controls.
+local edit_types = {
+  [settings.type.NUMBER] = "number", [settings.type.TOGGLE] = "boolean",
+  [settings.type.STRING] = "string", [settings.type.FILE] = "string",
+  [settings.type.DIRECTORY] = "string", [settings.type.FONT] = "table",
+  [settings.type.LIST_STRINGS] = "table", [settings.type.LIST_WIDGETS] = "table"
+}
+
+local function valid_edit(option, value)
+  local kind = option_type(option)
+  if kind == settings.type.SELECTION then
+    for _, choice in pairs(option.values) do
+      if choice[2] == value then return true end
+    end
+    return false
+  elseif kind == settings.type.COLOR then
+    if type(value) ~= "table" then return false end
+    for i = 1, 4 do
+      if type(value[i]) ~= "number" then return false end
+    end
+    return true
+  end
+  return not edit_types[kind] or type(value) == edit_types[kind]
+end
+
+---Only plain data can round-trip through user_settings.lua.
+---@param value any
+---@param parents? table
+---@return boolean
+local function valid_setting_value(value, parents)
+  local kind = type(value)
+  if kind ~= "table" then
+    return value == nil or kind == "string" or kind == "number" or kind == "boolean"
+  end
+  parents = parents or {}
+  if parents[value] then return false end
+  parents[value] = true
+  for key, item in pairs(value) do
+    if type(key) == "table" or not valid_setting_value(key)
+      or not valid_setting_value(item, parents) then
+      return false
+    end
+  end
+  parents[value] = nil
+  return true
+end
+
+---Prepare an edit before touching the file or the running configuration.
+local function prepare_setting(option, value, resetting)
+  if resetting then value = get_default_value(option)
+  else value = copy_setting_value(value) end
+  if option.set_value then
+    local result, err = option.set_value(value)
+    if result == nil and err then error(err, 0) end
+    if not valid_setting_value(result) then error("Invalid setting value", 0) end
+    value = result
+  end
+  if option_type(option) == settings.type.FONT and value ~= nil then
+    local group, err = load_font_settings(value)
+    if not group then error(err, 0) end
+    return serialize_font_settings(value), group
+  end
+  return value
+end
+
+local sync_controls
+
+---Save and apply an edit from either the API or a settings control.
+---Skip refreshing the originating control while the user is typing.
+local function save_edit(path, option, value, resetting, source)
+  local ok, converted, group = pcall(prepare_setting, option, value, resetting)
+  if not ok then return false, tostring(converted) end
+
+  local previous = get_config_value(settings.config, path)
+  if resetting or converted == nil then
+    remove_config_value(settings.config, path)
+  else
+    set_config_value(settings.config, path, copy_setting_value(converted))
+  end
+  local saved, err = save_settings(true)
+  if not saved then
+    if previous == nil then remove_config_value(settings.config, path)
+    else set_config_value(settings.config, path, previous) end
+    return false, err
+  end
+
+  apply_value(option, path, converted, group)
+  if resetting then source = nil end
+  sync_controls(path, converted, source)
+  return true
+end
+
+local function valid_path(path)
+  return type(path) == "string" and path ~= "" and not path:find("^%.")
+    and not path:find("%.$") and not path:find("%.%.")
+end
+
+---Read a saved override from user_settings.lua, including an explicit false.
+---This returns the stored value after any set_value conversion. Use core.config
+---for the effective runtime value. Tables are returned as independent copies.
+---@param path string Dotted path relative to core.config, e.g. "plugins.treeview.size"
+---@param default? any Value to return when no override exists
+---@return any value
+function settings.get(path, default)
+  if not valid_path(path) then return default end
+  return copy_setting_value(get_config_value(settings.config, path, default))
+end
+
+---Save an override to user_settings.lua and apply it to the running editor.
+---Registered options accept the same input as their controls, run their
+---set_value and on_apply hooks, and refresh all matching controls.
+---Custom flags need no config_spec. Read them with settings.get on startup,
+---since only registered options are merged automatically into core.config.
+---
+---```lua
+---local settings = require "plugins.settings"
+---local enabled = settings.get("custom.writer_mode", false)
+---assert(settings.set("custom.writer_mode", not enabled))
+---```
+---@param path string Dotted path relative to core.config, e.g. "line_limit"
+---@param value boolean|number|string|table|nil Plain data to save, or nil to reset
+---@return boolean saved
+---@return string? error Reason the edit was rejected or could not be saved
+function settings.set(path, value)
+  if not valid_path(path) or path == "plugins" or path:match("^plugins%.[^.]+$") then
+    return false, "Expected a path to an individual setting"
+  end
+  for _, root in ipairs { settings.config, config } do
+    local parent = root
+    for key in path:gmatch("([^.]+)%.") do
+      parent = parent[key]
+      if parent == nil then break end
+      if type(parent) ~= "table" then
+        return false, "Cannot write a setting under " .. key
+      end
+    end
+  end
+  if not valid_setting_value(value) then return false, "Invalid setting value" end
+
+  local option = find_option(path)
+  if option and value ~= nil and not valid_edit(option, value) then
+    return false, "Invalid value for " .. path
+  end
+  return save_edit(path, option or {}, value, value == nil)
+end
+
+---Remove a saved override, restoring the registered default or clearing
+---the live value for custom flags. Equivalent to settings.set(path, nil).
+---@param path string Dotted path relative to core.config
+---@return boolean saved
+---@return string? error Reason the reset was rejected or could not be saved
+function settings.reset(path)
+  return settings.set(path, nil)
 end
 
 ---Scan all plugins to check if they define a config_spec and load it.
@@ -1981,6 +2103,7 @@ end
 ---@class plugins.settings.resetbutton : widget.button
 ---@field enabled boolean Whether a saved override can be removed
 ---@field heading widget The option's label or toggle
+---@field control plugins.settings.control The widget this button resets
 ---@field layout_width number? Last available width used to wrap the heading
 ---@field filter_matches boolean? Whether the option matches the active search
 local ResetButton = Button:extend()
@@ -2039,6 +2162,88 @@ local function populate_widget_list(list, option, value)
   list.scroll.y, list.scroll.to.y = math.min(scroll, maximum), math.min(target, maximum)
 end
 
+---@class plugins.settings.control : widget
+---@field settings_path string Resolved configuration path
+---@field settings_option settings.option
+---@field settings_selection? integer Last accepted SelectBox index
+---@field settings_refreshing? boolean Ignore changes emitted by widget setters
+---@field reset_button? plugins.settings.resetbutton
+
+---Refresh an existing control without saving changes emitted by its setters.
+---@param widget plugins.settings.control
+---@param font_value? table Font metadata in place of the live renderer group
+local function refresh_control(widget, font_value)
+  local option = widget.settings_option
+  local value = copy_setting_value(get_config_value(config, widget.settings_path))
+  if widget:is(FontsList) then
+    value = font_value and prepare_font_settings(font_value)
+  elseif option.get_value then
+    value = option.get_value(value)
+  end
+  widget.settings_refreshing = true
+  if widget:is(NumberBox) then widget:set_value(value)
+  elseif widget:is(Toggle) then widget:set_toggle(value)
+  elseif widget:is(TextBox) then widget:set_text(value or "")
+  elseif widget:is(SelectBox) then
+    widget:set_selected(0)
+    for index in ipairs(widget.list.rows) do
+      if widget.list:get_row_data(index) == value then
+        widget:set_selected(index - 1)
+        break
+      end
+    end
+  elseif widget:is(ItemsList) then
+    widget.list:clear()
+    for _, item in ipairs(value or {}) do widget:add_item(item) end
+  elseif widget:is(WidgetList) then
+    populate_widget_list(widget, option, value)
+  elseif widget:is(FontsList) then
+    widget.list:clear()
+    for _, font in ipairs(value and value.fonts or {}) do widget:add_font(font) end
+    if value then widget:set_options(value.options) end
+  elseif widget:is(FilePicker) then widget:set_path(value)
+  elseif widget:is(ColorPicker) then widget:set_color(value)
+  end
+  widget.settings_refreshing = nil
+  core.redraw = true
+end
+
+---Commit a control edit and restore the previous selection on rejection.
+---@param widget plugins.settings.control
+---@param value any
+---@param resetting boolean
+local function save_control(widget, value, resetting)
+  local option = widget.settings_option
+  local ok, err = save_edit(widget.settings_path, option, value, resetting, widget)
+  if not ok then
+    core.error("Could not save %s: %s", option.label, err)
+    if widget:is(SelectBox) then
+      widget.settings_refreshing = true
+      widget:set_selected(widget.settings_selection)
+      widget.settings_refreshing = nil
+    end
+  end
+end
+
+---Read the edited value from the control that emitted the change.
+---@param widget plugins.settings.control
+---@param value any
+local function on_control_change(widget, value)
+  if widget.settings_refreshing then return end
+  if widget:is(SelectBox) then value = widget:get_selected_data()
+  elseif widget:is(ItemsList) then value = widget:get_items()
+  elseif widget:is(FontsList) then
+    value = { fonts = widget:get_fonts(), options = widget:get_options() }
+  end
+  save_control(widget, value, false)
+end
+
+---Restore a fresh declared default and remove the persisted override.
+function ResetButton:on_click()
+  self:set_enabled(get_config_value(settings.config, self.control.settings_path) ~= nil)
+  if self.enabled then save_control(self.control, nil, true) end
+end
+
 ---Helper function to add control for core, plugin, and standalone settings.
 ---@param pane widget
 ---@param option settings.option
@@ -2061,9 +2266,7 @@ local function add_control(pane, option, context)
   ---@type widget
   local widget = nil
 
-  if type(option.type) == "string" then
-    option.type = settings.type[option.type:upper()]
-  end
+  option.type = option_type(option)
 
   local reset
   -- Register the heading action before the control it resets.
@@ -2244,135 +2447,15 @@ local function add_control(pane, option, context)
     found = true
   end
 
-  if widget and type(path) ~= "nil" then
-    local previous_selection = widget:is(SelectBox) and widget:get_selected()
-    local restoring = false
-
-    ---Refresh one setting without saving changes emitted by its widget setters.
-    ---@param font_value? table Metadata for a font control instead of its runtime group
-    local function refresh_control(font_value)
-      local value = copy_setting_value(get_config_value(config, path, default_value))
-      if widget:is(FontsList) then
-        value = font_value and prepare_font_settings(font_value)
-      elseif option.get_value then
-        value = option.get_value(value)
-      end
-      restoring = true
-      if widget:is(NumberBox) then widget:set_value(value)
-      elseif widget:is(Toggle) then widget:set_toggle(value)
-      elseif widget:is(TextBox) then widget:set_text(value or "")
-      elseif widget:is(SelectBox) then
-        widget:set_selected(0)
-        for index in ipairs(widget.list.rows) do
-          if widget.list:get_row_data(index) == value then
-            widget:set_selected(index - 1)
-            break
-          end
-        end
-      elseif widget:is(ItemsList) then
-        widget.list:clear()
-        for _, item in ipairs(value or {}) do widget:add_item(item) end
-      elseif widget:is(WidgetList) then
-        populate_widget_list(widget, option, value)
-      elseif widget:is(FontsList) then
-        widget.list:clear()
-        for _, font in ipairs(value and value.fonts or {}) do widget:add_font(font) end
-        if value then widget:set_options(value.options) end
-      elseif widget:is(FilePicker) then widget:set_path(value)
-      elseif widget:is(ColorPicker) then widget:set_color(value)
-      end
-      restoring = false
-      if widget:is(SelectBox) then previous_selection = widget:get_selected() end
-      core.redraw = true
-    end
-
-    ---Apply edited values or a reset through the same conversions and callbacks.
-    ---@param value any Value in the control's edit representation
-    ---@param resetting? boolean Remove the saved override instead of saving the value
-    ---@return boolean applied
-    local function apply_value(value, resetting)
-      if option.set_value then
-        local ok, result, err = pcall(option.set_value, value)
-        if not ok or result == nil and err then
-          err = ok and err or result
-          core.error("Could not save %s: %s", option.label, err)
-          if widget:is(SelectBox) then
-            restoring = true
-            widget:set_selected(previous_selection)
-            restoring = false
-          end
-          return false
-        end
-        value = result
-      end
-
-      local live_value = copy_setting_value(value)
-      if widget:is(FontsList) and value ~= nil then
-        local err
-        live_value, err = load_font_settings(value)
-        if not live_value then
-          core.error("Could not load %s: %s", option.label, err)
-          return false
-        end
-        value = serialize_font_settings(value)
-      end
-
-      local previous_saved = get_config_value(settings.config, path)
-      if resetting or value == nil then
-        remove_config_value(settings.config, path)
-      else
-        set_config_value(settings.config, path, copy_setting_value(value))
-      end
-      if not save_settings() then
-        if previous_saved == nil then remove_config_value(settings.config, path)
-        else set_config_value(settings.config, path, previous_saved) end
-        return false
-      end
-
-      if widget:is(FontsList) then
-        set_config_value(option.fonts_list or config,
-          option.fonts_list and option.path or path, live_value)
-        option.font_error = nil
-      else
-        set_config_value(config, path, live_value)
-      end
-      if option.on_apply then
-        option.on_apply(value)
-      end
-      if resetting then refresh_control(value) end
-      if widget:is(SelectBox) then previous_selection = widget:get_selected() end
-      if reset then reset:set_enabled(get_config_value(settings.config, path) ~= nil) end
-      return true
-    end
-
-    ---Save user edits while ignoring callbacks from a programmatic refresh.
-    ---@param value any New widget value
-    function widget:on_change(value)
-      if restoring then return end
-      if self:is(SelectBox) then value = self:get_selected_data()
-      elseif self:is(ItemsList) then value = self:get_items()
-      elseif self:is(FontsList) then
-        value = { fonts = self:get_fonts(), options = self:get_options() }
-      end
-      apply_value(value)
-    end
-
+  if widget and path then
+    widget.settings_path = path
+    widget.settings_option = option
+    widget.on_change = on_control_change
+    if widget:is(SelectBox) then widget.settings_selection = widget:get_selected() end
     if reset then
-      reset.heading = heading
+      reset.control, reset.heading = widget, heading
       heading.settings_reset = reset
       widget.reset_button = reset
-      ---Restore a fresh declared default and remove the persisted override.
-      function reset:on_click()
-        self:set_enabled(get_config_value(settings.config, path) ~= nil)
-        if not self.enabled then return end
-        local ok, value = pcall(get_default_value, option)
-        if not ok then
-          core.error("Could not reset %s: %s", option.label, value)
-          return
-        end
-        default_value = value
-        apply_value(copy_setting_value(default_value), true)
-      end
     end
   end
 
@@ -2562,7 +2645,7 @@ function Settings:enable_plugin(plugin)
           pane = pane.container
         end
 
-        merge_plugin_settings(plugin, options)
+        each_option(options, plugin, merge_option)
 
         for _, opt in ipairs(options) do
           ---@type settings.option
@@ -2869,6 +2952,48 @@ end
 ---@field private sections widget.foldingbook?
 ---@field private config_spec settings.config_spec
 local ConfigView = Widget:extend()
+
+---Refresh matching controls, leaving the active edit and its cursor intact.
+local function refresh_pane(pane, path, value, source)
+  for _, widget in ipairs(pane.childs) do
+    if rawget(widget, "settings_path") == path then
+      if widget ~= source then refresh_control(widget, value) end
+      if widget:is(SelectBox) then widget.settings_selection = widget:get_selected() end
+      if widget.reset_button then
+        widget.reset_button:set_enabled(get_config_value(settings.config, path) ~= nil)
+      end
+    end
+  end
+end
+
+---Searchable books retain filtered sections in all_panes.
+local function refresh_book(book, ...)
+  for _, pane in ipairs(book.all_panes or book.panes) do
+    refresh_pane(pane.container, ...)
+  end
+end
+
+local function refresh_view(view, ...)
+  if view:is(Settings) then
+    refresh_book(view.core_sections, ...)
+    refresh_book(view.plugin_sections, ...)
+  elseif view:is(ConfigView) then
+    if view.sections then refresh_book(view.sections, ...)
+    else refresh_pane(view, ...) end
+  end
+end
+
+---The main Settings view survives closing its tab. Generated views live in nodes.
+---@param path string
+---@param value any
+---@param source? plugins.settings.control
+function sync_controls(path, value, source)
+  if settings.ui then refresh_view(settings.ui, path, value, source) end
+  if not core.root_view then return end
+  for _, view in ipairs(core.root_view.root_node:get_children()) do
+    if view ~= settings.ui then refresh_view(view, path, value, source) end
+  end
+end
 
 ---Return whether a table looks like a settings option.
 ---@param value any
