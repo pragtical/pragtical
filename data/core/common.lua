@@ -812,6 +812,33 @@ function common.path_belongs_to(filename, path)
 end
 
 
+---Follow a directory link at most once per scan, skipping links to ancestors.
+---@param path string
+---@param followed table<string,boolean>|false Visited directories, or false to skip links.
+---@return boolean
+function common.follow_symlink(path, followed)
+  if not followed then return false end
+  local target = system.absolute_path(path, true)
+  if not target or followed[target] then return false end
+  -- A link in another tree can point back to any of our ancestors.
+  local dir = (common.dirname(path) or ".") .. PATHSEP
+  local parent = system.absolute_path(dir, true)
+  if not parent then return false end
+  repeat
+    dir = parent
+    followed[dir] = true
+    parent = common.dirname(dir)
+  until not parent or parent == dir
+  if PLATFORM == "Windows" then
+    -- dirname strips the trailing separator from a drive root.
+    target = target:gsub("\\$", "")
+  end
+  if followed[target] then return false end
+  followed[target] = true
+  return true
+end
+
+
 ---Makes a path relative to the given reference directory when possible.
 ---@param ref_dir string The path to check against.
 ---@param dir string The input path.
@@ -968,56 +995,43 @@ function common.mkdirp(path)
 end
 
 
----Removes a path.
+---Removes a path. Symbolic links are removed without following their targets.
 ---@param path string
----@param recursively boolean If true, the function will attempt to remove everything in the specified path.
+---@param recursively? boolean Also remove the contents of a directory.
 ---@return boolean success
 ---@return string|nil error
----@return string|nil path The path where the error occured.
+---@return string|nil path The path where the error occurred.
 function common.rm(path, recursively)
-  local stat = system.get_file_info(path)
-  if not stat or (stat.type ~= "file" and stat.type ~= "dir") then
+  -- A trailing separator would force lstat to follow a directory link.
+  local windows = PLATFORM == "Windows"
+  local clean = path:gsub(windows and "[/\\]+$" or "/+$", "")
+  local name = clean:match(windows and "[^/\\]+$" or "[^/]+$")
+  if not name or name == "." or name == ".." or (windows and clean:match("^%a:$")) then
     return false, "invalid path given", path
   end
 
-  if stat.type == "file" then
-    local removed, error = os.remove(path)
-    if not removed then
-      return false, error, path
-    end
-  else
-    local contents = system.list_dir(path)
+  local stat = system.get_file_info(clean, false)
+  if not stat or not stat.type or (clean ~= path and stat.type == "file") then
+    return false, "invalid path given", clean
+  end
+
+  if stat.type == "dir" and not stat.symlink then
+    local contents, err = system.list_dir(clean)
+    if not contents then return false, err, clean end
     if #contents > 0 and not recursively then
-      return false, "directory is not empty", path
+      return false, "directory is not empty", clean
     end
 
-    for _, item in pairs(contents) do
-      local item_path = path .. PATHSEP .. item
-      local item_stat = system.get_file_info(item_path)
-
-      if not item_stat then
-        return false, "invalid file encountered", item_path
-      end
-
-      if item_stat.type == "dir" then
-        local deleted, error, ipath = common.rm(item_path, recursively)
-        if not deleted then
-          return false, error, ipath
-        end
-      elseif item_stat.type == "file" then
-        local removed, error = os.remove(item_path)
-        if not removed then
-          return false, error, item_path
-        end
-      end
-    end
-
-    local removed, error = system.rmdir(path)
-    if not removed then
-      return false, error, path
+    for _, item in ipairs(contents) do
+      local ok, error, failed = common.rm(clean .. PATHSEP .. item, true)
+      if not ok then return false, error, failed end
     end
   end
 
+  -- SDL removes a directory link or Windows junction without entering it.
+  local remove = stat.type == "file" and os.remove or system.rmdir
+  local removed, err = remove(clean)
+  if not removed then return false, err, clean end
   return true
 end
 

@@ -258,6 +258,14 @@ settings.add("General",
       end
     },
     {
+      label = "Follow Symlinks",
+      description = "Follow directory links when indexing and searching project files. "
+        .. "This can include files outside the project.",
+      path = "follow_symlinks",
+      type = settings.type.TOGGLE,
+      default = false
+    },
+    {
       label = "Ignore Files",
       description = "List of lua patterns matching files to be ignored by the editor.",
       path = "ignore_files",

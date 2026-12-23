@@ -803,7 +803,25 @@ static int f_list_dir(lua_State *L) {
 
 
 #ifdef _WIN32
-  #define realpath(x, y) _wfullpath(y, x, MAX_PATH)
+// _wfullpath expands relative paths but does not resolve directory junctions.
+static LPWSTR resolve_path(LPCWSTR path) {
+  HANDLE handle = CreateFileW(
+    path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL
+  );
+  if (handle == INVALID_HANDLE_VALUE) return NULL;
+  DWORD size = GetFinalPathNameByHandleW(handle, NULL, 0, 0);
+  LPWSTR result = size ? SDL_malloc(sizeof(WCHAR) * size) : NULL;
+  if (result) {
+    DWORD len = GetFinalPathNameByHandleW(handle, result, size, 0);
+    if (!len || len >= size) {
+      SDL_free(result);
+      result = NULL;
+    }
+  }
+  CloseHandle(handle);
+  return result;
+}
 #endif
 
 static int f_absolute_path(lua_State *L) {
@@ -812,7 +830,8 @@ static int f_absolute_path(lua_State *L) {
   LPWSTR wpath = utfconv_utf8towc(path);
   if (!wpath) { return 0; }
 
-  LPWSTR wfullpath = realpath(wpath, NULL);
+  LPWSTR wfullpath = lua_isboolean(L, 2) && lua_toboolean(L, 2)
+    ? resolve_path(wpath) : _wfullpath(NULL, wpath, MAX_PATH);
   SDL_free(wpath);
   if (!wfullpath) { return 0; }
 
@@ -830,6 +849,7 @@ static int f_absolute_path(lua_State *L) {
 
 static int f_get_file_info(lua_State *L) {
   const char *path = luaL_checkstring(L, 1);
+  const bool follow = !lua_isboolean(L, 2) || lua_toboolean(L, 2);
 
   lua_newtable(L);
 #ifdef _WIN32
@@ -857,14 +877,16 @@ static int f_get_file_info(lua_State *L) {
   lua_pushinteger(L, large_int.QuadPart);
   lua_setfield(L, -2, "size");
 
-  lua_pushstring(L, data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ? "dir" : "file");
+  const bool directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  const bool link = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+  lua_pushstring(L, !follow && link ? "link" : directory ? "dir" : "file");
   lua_setfield(L, -2, "type");
 
-  lua_pushboolean(L, data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY && data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+  lua_pushboolean(L, link && (directory || !follow));
   lua_setfield(L, -2, "symlink");
 #else
   struct stat s;
-  int err = stat(path, &s);
+  int err = follow ? stat(path, &s) : lstat(path, &s);
   if (err < 0) {
     lua_pushnil(L);
     lua_pushstring(L, strerror(errno));
@@ -878,6 +900,8 @@ static int f_get_file_info(lua_State *L) {
     lua_pushstring(L, "file");
   } else if (S_ISDIR(s.st_mode)) {
     lua_pushstring(L, "dir");
+  } else if (S_ISLNK(s.st_mode)) {
+    lua_pushstring(L, "link");
   } else {
     lua_pushnil(L);
   }
@@ -898,11 +922,9 @@ static int f_get_file_info(lua_State *L) {
   lua_pushnumber(L, mtime);
   lua_setfield(L, -2, "modified");
 
-  if (S_ISDIR(s.st_mode)) {
-    if (lstat(path, &s) == 0) {
-      lua_pushboolean(L, S_ISLNK(s.st_mode));
-      lua_setfield(L, -2, "symlink");
-    }
+  if (!follow || (S_ISDIR(s.st_mode) && lstat(path, &s) == 0)) {
+    lua_pushboolean(L, S_ISLNK(s.st_mode));
+    lua_setfield(L, -2, "symlink");
   }
 #endif
   return 1;

@@ -182,9 +182,7 @@ end
 function storage.clear(module, key, project)
   assert(project == nil or module ~= nil, "clearing project storage requires a module")
   local path = module_key_to_path(module, key, project)
-  if system.get_file_info(path) then
-    common.rm(path, true)
-  end
+  common.rm(path, true)
 end
 
 

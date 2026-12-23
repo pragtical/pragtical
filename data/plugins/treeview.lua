@@ -1203,13 +1203,30 @@ command.add(
   end, {
   ["treeview:delete"] = function(item)
     local filename = item.abs_filename
-    local relfilename = item.filename
+    local relfilename = common.relative_path(item.project.path, filename)
     if item.project ~= core.root_project() then
       -- add secondary project dirs names to the file path to show
-      relfilename = common.basename(item.abs_filename) .. PATHSEP .. relfilename
+      relfilename = common.basename(item.project.path) .. PATHSEP .. relfilename
     end
-    local file_info = system.get_file_info(filename)
-    local file_type = file_info.type == "dir" and "Directory" or "File"
+    local file_info, err = system.get_file_info(filename, false)
+    if not file_info then
+      core.error("Error: %s - \"%s\"", err, filename)
+      return
+    end
+    local directory = file_info.type == "dir" and not file_info.symlink
+    local file_type, message
+    if file_info.symlink then
+      file_type = "Symbolic Link"
+      message = string.format(
+        "Delete the symbolic link \"%s\"?\nIts target will be preserved.", relfilename
+      )
+    else
+      file_type = directory and "Directory" or "File"
+      message = string.format(
+        "Are you sure you want to delete the %s?\n%s: %s",
+        file_type:lower(), file_type, relfilename
+      )
+    end
     -- Ask before deleting
     local opt = {
       { text = "Yes", default_yes = true },
@@ -1217,25 +1234,14 @@ command.add(
     }
     core.nag_view:show(
       string.format("Delete %s", file_type),
-      string.format(
-        "Are you sure you want to delete the %s?\n%s: %s",
-        file_type:lower(), file_type, relfilename
-      ),
+      message,
       opt,
       function(item)
         if item.text == "Yes" then
-          if file_info.type == "dir" then
-            local deleted, error, path = common.rm(filename, true)
-            if not deleted then
-              core.error("Error: %s - \"%s\" ", error, path)
-              return
-            end
-          else
-            local removed, error = os.remove(filename)
-            if not removed then
-              core.error("Error: %s - \"%s\"", error, filename)
-              return
-            end
+          local deleted, error, path = common.rm(filename, directory)
+          if not deleted then
+            core.error("Error: %s - \"%s\"", error, path)
+            return
           end
           core.log("Deleted \"%s\"", filename)
         end
