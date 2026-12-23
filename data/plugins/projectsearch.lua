@@ -652,6 +652,7 @@ local function files_search_thread(tid, options)
   local current_worker = 1
   for _, root_data in ipairs(roots) do
     local root = root_data.path
+    local followed = options.follow_symlinks and {}
     local directories = {""}
     while #directories > 0 do
       for didx, directory in ipairs(directories) do
@@ -668,9 +669,8 @@ local function files_search_thread(tid, options)
 
         if files then
           for _, file in ipairs(files) do
-            local info = system.get_file_info(
-              dir_path .. pathsep .. file
-            )
+            local file_path = dir_path .. pathsep .. file
+            local info = system.get_file_info(file_path)
             count = count + 1
             if
               info and not commons.match_ignore_rule(
@@ -681,10 +681,11 @@ local function files_search_thread(tid, options)
                 not excludes or not path_match(directory..file, excludes, info, true)
               )
             then
-              if info.type == "dir" then
+              if info.type == "dir"
+                and (not info.symlink or commons.follow_symlink(file_path, followed))
+              then
                 table.insert(directories, directory .. file)
-              elseif info.size <= file_size_limit then
-                local file_path = dir_path .. pathsep .. file
+              elseif info.type == "file" and info.size <= file_size_limit then
                 local display_path
                 if root_data.display_prefix then
                   display_path = root_data.display_prefix
@@ -885,6 +886,7 @@ function ResultsView:begin_search(path, text, search_type, insensitive, whole_wo
         roots = roots,
         pathsep = PATHSEP,
         ignore_files = core.get_ignore_file_rules(),
+        follow_symlinks = config.follow_symlinks,
         workers = workers,
         file_size_limit = config.file_size_limit * 1e6,
         includes = parse_filters(self, self.includes_text:get_text()),

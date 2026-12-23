@@ -19,6 +19,7 @@ local function setup(native)
   state.directories[root .. PATHSEP .. "src"] = { "two.txt" }
   local config = {
     file_size_limit = 10,
+    follow_symlinks = false,
     plugins = { findfile = { show_recent = false, enable_cache = true } }
   }
   local core = {
@@ -109,14 +110,18 @@ local function setup(native)
         else
           state.ui_stats = state.ui_stats + 1
         end
-        return { type = state.directories[path] and "dir" or "file", size = 1 }
+        return {
+          type = state.directories[path] and "dir" or "file",
+          symlink = path == state.directory_link,
+          size = 1
+        }
       end
     }, { __index = system })
   }, { __index = _G })
   local chunk = assert(loadfile(DATADIR .. "/plugins/findfile.lua", "t", env))
   if setfenv then setfenv(chunk, env) end
   chunk()
-  state.core, state.config = core, config.plugins.findfile
+  state.core, state.config, state.core_config = core, config.plugins.findfile, config
   function state:start() self.commands["core:find-file"]() end
   function state:step()
     local co = self.coroutines[#self.coroutines]
@@ -260,6 +265,28 @@ test.describe("findfile", function()
     test.equal(state:step(), "dead")
     test.equal(#state.workers, 0)
     test.equal(#state.errors, 0)
+  end)
+
+  test.test("changing follow_symlinks refreshes the cached index", function(context)
+    local state = setup()
+    local root = USERDIR .. PATHSEP .. "findfile-links-" .. system.get_process_id()
+    context.root = root
+    state.core.projects = {{ path = root }}
+    state.directory_link = root .. PATHSEP .. "linked"
+    -- Mock the link flag, but let the scanner resolve an existing directory.
+    test.ok(common.mkdirp(state.directory_link))
+    state.directories[root] = { "one.txt", "linked" }
+    state.directories[state.directory_link] = { "outside.txt" }
+    for _, follow in ipairs { false, true, false } do
+      state.core_config.follow_symlinks = follow
+      state:start()
+      state:step()
+      test.ok(state:run_worker())
+      state:finish()
+      local expected = { "one.txt" }
+      if follow then expected[2] = "linked" .. PATHSEP .. "outside.txt" end
+      test.same(state.suggestions, expected)
+    end
   end)
 
   test.test("directory traversal checks shutdown every 64 directories", function()

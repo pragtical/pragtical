@@ -76,6 +76,32 @@ test.describe("core.common", function()
     end
   end)
 
+  test.test("rm preserves directory link targets during direct and recursive deletion", function()
+    local parent = join_path(temp_root, "projects")
+    local link = join_path(parent, "linked")
+    local target_file = join_path(temp_root, "testdir", "subdir", "nested.lua")
+    local function create_link()
+      local args = PLATFORM == "Windows"
+        and { "cmd.exe", "/d", "/c", "mklink", "/j", "linked", "..\\testdir" }
+        or { "ln", "-s", "../testdir", "linked" }
+      local proc = assert(process.start(args, { cwd = parent }))
+      test.equal(proc:wait(5000, 0.01), 0)
+      test.ok(system.get_file_info(link).symlink)
+      test.equal(system.get_file_info(link, false).type, "link")
+    end
+
+    create_link()
+    test.ok(common.rm(link .. PATHSEP))
+    test.is_nil(system.get_file_info(link, false))
+    test.not_nil(system.get_file_info(target_file))
+
+    create_link()
+    test.not_ok(common.rm(parent))
+    test.ok(common.rm(parent, true))
+    test.is_nil(system.get_file_info(parent))
+    test.not_nil(system.get_file_info(target_file))
+  end)
+
   test.describe("uri_list_to_paths", function()
     test.test("converts file URIs and decodes percent escapes", function()
       local uri, expected

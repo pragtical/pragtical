@@ -135,6 +135,13 @@ config.force_scrollbar_status = false
 ---@type number
 config.file_size_limit = 10
 
+---Follow directory symlinks when indexing and searching project files.
+---Links to individual files and explicitly opened folders are unaffected.
+---
+---Defaults to false.
+---@type boolean
+config.follow_symlinks = false
+
 ---A list of files and directories to ignore.
 ---Each element is a Lua pattern, where patterns ending with a forward slash
 ---are recognized as directories while patterns ending with an anchor ("$") are

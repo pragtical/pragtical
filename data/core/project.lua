@@ -112,12 +112,16 @@ end
 
 local function find_files_rec(project, path)
   local entries = {}
+  local followed = config.follow_symlinks and {}
   get_dir_content(project, path, entries)
 
   for _, info in ipairs(entries) do
     if info.type == "file" then
       coroutine.yield(project, info)
-    elseif not common.match_pattern(common.basename(info.filename), config.ignore_files) and info.type then
+    elseif info.type == "dir"
+      and not common.match_pattern(common.basename(info.filename), config.ignore_files)
+      and (not info.symlink or common.follow_symlink(info.filename, followed))
+    then
       get_dir_content(project, info.filename, entries)
     end
   end

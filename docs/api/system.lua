@@ -8,6 +8,7 @@ system = {}
 ---@alias system.fileinfotype
 ---| "file"  # It is a file.
 ---| "dir"   # It is a directory.
+---| "link"  # A symbolic link or Windows reparse point when follow_links is false.
 ---| nil     # The file type is unspecified.
 
 ---
@@ -15,7 +16,7 @@ system = {}
 ---@field public modified number A timestamp in seconds.
 ---@field public size number Size in bytes.
 ---@field public type system.fileinfotype Type of file
----@field public symlink boolean The directory is a symlink. This field is only set on Linux and on directories.
+---@field public symlink? boolean True for directory links and for links inspected with follow_links=false.
 
 ---@class system.dialogoptions.filter
 ---@field name string
@@ -237,7 +238,7 @@ function system.raise_window(window) end
 function system.show_fatal_error(title, message) end
 
 ---
----Deletes an empty directory.
+---Deletes an empty directory or removes a link without deleting its target.
 ---
 ---@param path string
 ---@return boolean success True if the operation suceeded, false otherwise
@@ -289,18 +290,20 @@ function system.list_dir(path) end
 ---Converts a relative path from current directory to the absolute one.
 ---
 ---@param path string
+---@param resolve_links? boolean Resolve links and junctions on Windows. Other platforms always resolve links.
 ---
 ---@return string? abspath
-function system.absolute_path(path) end
+function system.absolute_path(path, resolve_links) end
 
 ---
 ---Get details about a given file or path.
 ---
 ---@param path string Can be a file or a directory path
+---@param follow_links? boolean Set to false to inspect the link itself, including broken links. Defaults to true.
 ---
 ---@return system.fileinfo|nil info Path details or nil if empty or error.
 ---@return string? message Error message in case of error.
-function system.get_file_info(path) end
+function system.get_file_info(path, follow_links) end
 
 
 ---@alias system.fstype
