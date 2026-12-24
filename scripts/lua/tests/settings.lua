@@ -686,6 +686,10 @@ test.describe("settings search", function()
   end)
 
   test.after_each(function(c)
+    if c.status_layout then
+      settings.reset("statusbar.items")
+      core.status_view:remove_item("test:late")
+    end
     c.view:destroy()
     core.root_view, core.active_view, core.last_active_view, core.next_active_view = c.root, c.active, c.last, c.next
     settings.config, settings.plugins, settings.plugin_sections = c.saved, c.plugins, c.sections
@@ -705,6 +709,57 @@ test.describe("settings search", function()
     end
     test.fail("missing setting: " .. label)
   end
+
+  test.it("moves status items between columns and resets their original order", function(c)
+    c.status_layout = true
+    local bar, book = core.status_view, c.view.core_sections
+    book.search:set_text("status bar items")
+    local widget = option(book, "Status Bar", "Status Bar Items")
+    local item = bar:get_item("doc:stats")
+    local previous = bar:get_items_list(bar.Item.RIGHT)
+    for i, candidate in ipairs(previous) do
+      if candidate == item then widget.lists.right:set_selected(i) end
+    end
+    local index = widget.lists.right:get_selected()
+    widget.buttons.up:on_click()
+    test.equal(widget.lists.right:get_selected(), index - 1)
+    test.equal(bar:get_items_list(bar.Item.RIGHT)[index - 1], item)
+    test.equal(settings.get("statusbar.items").order.right[index - 1], item.name)
+    test.is_nil(config.statusbar and config.statusbar.items)
+    widget.reset_button:on_click()
+    test.is_nil(settings.get("statusbar.items"))
+    test.equal(bar:get_items_list(bar.Item.RIGHT)[index], item)
+
+    widget.buttons.disabled:on_click()
+    test.not_ok(item.visible)
+    test.is_nil(widget.lists.right:get_selected())
+    test.equal(widget.lists.disabled:get_row_data(widget.lists.disabled:get_selected()), item.name)
+    widget.buttons.left:on_click()
+    test.ok(item.visible)
+    test.equal(item.alignment, bar.Item.LEFT)
+    test.same(settings.get("statusbar.items"), { [item.name] = "left" })
+    local last = #widget.lists.left.rows
+    widget.buttons.up:on_click()
+    test.equal(widget.lists.left:get_selected(), last - 1)
+    widget.buttons.down:on_click()
+    test.equal(widget.lists.left:get_selected(), last)
+    widget.buttons.down:on_click()
+    test.equal(widget.lists.left:get_selected(), last)
+
+    local late = bar:add_item({ name = "test:late", alignment = bar.Item.RIGHT, position = 1 })
+    widget:update()
+    test.equal(widget.lists.right:get_row_data(1), late.name)
+    widget.buttons.right:on_click()
+    test.equal(item.alignment, bar.Item.RIGHT)
+    widget.buttons.disabled:on_click()
+    widget.reset_button:on_click()
+    test.is_nil(settings.get("statusbar.items"))
+    test.ok(item.visible)
+    table.insert(previous, 1, late)
+    for i, candidate in ipairs(bar:get_items_list(bar.Item.RIGHT)) do
+      test.equal(candidate, previous[i])
+    end
+  end)
 
   for _, tab in ipairs { "core", "plugins", "colors", "keybindings" } do
     test.it("clears the " .. tab .. " search through its internal icon", function(c)

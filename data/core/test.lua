@@ -880,10 +880,10 @@ function test.report(results, options)
   local function write_item(item)
     local line = string.format("%s %s", status_label(item.status), item.full_name)
     write(line)
-    core.log("%s %s", status_text(item.status), item.full_name)
+    core.log_quiet("%s %s", status_text(item.status), item.full_name)
     if item.message and item.message ~= "" then
       write(item.message:gsub("^", "  "))
-      core.log("%s", item.message)
+      core.log_quiet("%s", item.message)
     end
   end
 
@@ -930,10 +930,11 @@ function test.report_item(item, options)
     or colorize(text, "yellow")
 
   write(string.format("%s %s", label, item.full_name))
-  core.log("%s %s", text, item.full_name)
+  -- A progress notification can intercept the next UI test's clicks.
+  core.log_quiet("%s %s", text, item.full_name)
   if item.message and item.message ~= "" then
     write(item.message:gsub("^", "  "))
-    core.log("%s", item.message)
+    core.log_quiet("%s", item.message)
   end
 end
 

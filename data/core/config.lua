@@ -90,7 +90,13 @@ config.audio_player = {
 ---@type number
 config.max_log_items = 800
 
----The timeout, in seconds, before a message dissapears from StatusView.
+---Temporarily replace status bar items with the latest notification.
+---
+---Defaults to false.
+---@type boolean
+config.inline_messages = false
+
+---The timeout, in seconds, before a status notification disappears.
 ---
 ---Defaults to 5.
 ---@type number

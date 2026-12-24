@@ -1083,6 +1083,75 @@ settings.add("Development",
   }
 )
 
+-- This layout belongs to Settings. StatusView keeps the live item state.
+---@class plugins.settings.statusitems : widget
+local StatusItems = Widget:extend()
+local status_items_path = "statusbar.items"
+
+local function status_column(item)
+  if not item.visible then return "disabled" end
+  return item.alignment == core.status_view.Item.LEFT and "left" or "right"
+end
+
+local status_item_defaults, status_item_order = {}, {}
+
+local function restore_status_items()
+  local bar = core.status_view
+  for name, original in pairs(status_item_defaults) do
+    local item = bar:get_item(name)
+    if item then
+      item.alignment, item.visible = original.alignment, original.visible
+    end
+  end
+  bar:order_items(status_item_order)
+  status_item_defaults, status_item_order = {}, {}
+end
+
+-- Reorder only the slots occupied by saved items in this column. New plugins
+-- keep their requested positions and temporarily absent items are skipped.
+local function order_status_items(bar, order)
+  local names, positions = {}, {}
+  local items = bar:get_items_list()
+  for i, item in ipairs(items) do
+    names[i], positions[item.name] = item.name, i
+  end
+  for column, saved in pairs(order) do
+    local slots, present = {}, {}
+    for _, name in ipairs(saved) do
+      local i = positions[name]
+      if i and status_column(items[i]) == column then
+        slots[#slots + 1], present[#present + 1] = i, name
+      end
+    end
+    table.sort(slots)
+    for i, slot in ipairs(slots) do names[slot] = present[i] end
+  end
+  bar:order_items(names)
+end
+
+local function apply_status_items(placements)
+  restore_status_items()
+  if not next(placements) then return end
+  local bar = core.status_view
+  -- Snapshot the original order before move_item changes the live list.
+  for i, item in ipairs(bar:get_items_list()) do status_item_order[i] = item.name end
+  for _, name in ipairs(status_item_order) do
+    local placement = placements[name]
+    if placement == "left" or placement == "right" or placement == "disabled" then
+      local item = bar:get_item(name)
+      status_item_defaults[name] = { alignment = item.alignment, visible = item.visible }
+      if placement == "disabled" then
+        item:hide()
+      else
+        local side = placement == "left" and bar.Item.LEFT or bar.Item.RIGHT
+        if item.alignment ~= side then bar:move_item(name, -1, side) end
+        item:show()
+      end
+    end
+  end
+  if placements.order then order_status_items(bar, placements.order) end
+end
+
 settings.add("Status Bar",
   {
     {
@@ -1110,8 +1179,15 @@ settings.add("Status Bar",
       end
     },
     {
+      label = "Inline Notifications",
+      description = "Temporarily replace status bar items with the latest notification.",
+      path = "inline_messages",
+      type = settings.type.TOGGLE,
+      default = false
+    },
+    {
       label = "Messages Timeout",
-      description = "The amount in seconds before a notification dissapears.",
+      description = "The number of seconds before a notification disappears.",
       path = "message_timeout",
       type = settings.type.NUMBER,
       default = 5,
@@ -1128,6 +1204,14 @@ settings.add("Status Bar",
         {"Character", "char"},
         {"Byte", "byte"}
       }
+    },
+    {
+      label = "Status Bar Items",
+      description = "Select an item to move it between columns or change its order with Up and Down.",
+      path = status_items_path,
+      type = StatusItems,
+      default = {},
+      on_apply = apply_status_items
     }
   }
 )
@@ -1702,8 +1786,10 @@ end
 
 ---Apply the runtime value once. Font controls store metadata but use a font group.
 local function apply_value(option, path, value, group)
-  set_config_value(option.fonts_list or config,
-    option.fonts_list and option.path or path, group or copy_setting_value(value))
+  if option.type ~= StatusItems then
+    set_config_value(option.fonts_list or config,
+      option.fonts_list and option.path or path, group or copy_setting_value(value))
+  end
   if group then option.font_error = nil end
   if option.on_apply then option.on_apply(value) end
 end
@@ -1743,7 +1829,8 @@ local edit_types = {
   [settings.type.NUMBER] = "number", [settings.type.TOGGLE] = "boolean",
   [settings.type.STRING] = "string", [settings.type.FILE] = "string",
   [settings.type.DIRECTORY] = "string", [settings.type.FONT] = "table",
-  [settings.type.LIST_STRINGS] = "table", [settings.type.LIST_WIDGETS] = "table"
+  [settings.type.LIST_STRINGS] = "table", [settings.type.LIST_WIDGETS] = "table",
+  [StatusItems] = "table"
 }
 
 local function valid_edit(option, value)
@@ -2166,6 +2253,139 @@ function ResetButton:set_enabled(enabled)
   core.redraw = true
 end
 
+local status_columns = {
+  { key = "left", title = "Left", label = "Move Left", icon = "<" },
+  { key = "disabled", title = "Disabled", label = "Disable", icon = "C" },
+  { key = "right", title = "Right", label = "Move Right", icon = ">" }
+}
+local status_actions = {
+  status_columns[1], status_columns[2], status_columns[3],
+  { key = "up", label = "↑ Up", compact = "↑", step = -1 },
+  { key = "down", label = "↓ Down", compact = "↓", step = 1 }
+}
+
+function StatusItems:new(parent)
+  StatusItems.super.new(self, parent)
+  self.border.width = 0
+  self.lists, self.buttons = {}, {}
+  for _, column in ipairs(status_columns) do
+    local list = ListBox(self)
+    list:add_column(column.title)
+    self.lists[column.key] = list
+    -- Both mouse clicks and keyboard navigation go through set_selected.
+    function list.set_selected(target, index)
+      if not index and target:get_selected() then self.selected = nil end
+      ListBox.set_selected(target, index)
+      if index then
+        for _, other in pairs(self.lists) do
+          if other ~= target then ListBox.set_selected(other, nil) end
+        end
+        self.selected = target:get_row_data(index)
+      end
+    end
+  end
+  for _, action in ipairs(status_actions) do
+    local button = Button(self, action.label)
+    button:set_icon(action.icon)
+    button:set_tooltip(action.label)
+    self.buttons[action.key] = button
+    function button.on_click() self:move_selected(action) end
+  end
+  self:refresh()
+end
+
+function StatusItems:move_selected(action)
+  local column = self.placements[self.selected]
+  if not column or column == action.key then return end
+  local placements = settings.get(status_items_path, {})
+  if action.step then
+    local list = self.lists[column]
+    local index = list:get_selected()
+    local target = index + action.step
+    if not list.rows[target] then return end
+    local names = {}
+    for i in ipairs(list.rows) do names[i] = list:get_row_data(i) end
+    names[index], names[target] = names[target], names[index]
+    placements.order = placements.order or {}
+    placements.order[column] = names
+  else
+    placements[self.selected] = action.key
+  end
+  self:on_change(placements)
+  self:refresh()
+end
+
+function StatusItems:refresh()
+  local selected = self.selected
+  self.selected = nil
+  for _, list in pairs(self.lists) do list:clear() end
+  self.names, self.placements = {}, {}
+  for index, item in ipairs(core.status_view:get_items_list()) do
+    local key = status_column(item)
+    self.names[index], self.placements[item.name] = item.name, key
+    local list = self.lists[key]
+    list:add_row({ command.prettify_name(item.name) }, item.name)
+    if item.name == selected then list:set_selected(#list.rows) end
+  end
+  for _, list in pairs(self.lists) do
+    list:set_visible_rows()
+    if list:get_selected() then list:move_selection(0) end
+  end
+end
+
+function StatusItems:update()
+  if not StatusItems.super.update(self) then return false end
+  -- Commands and plugins can also move or hide items outside Settings.
+  local items = core.status_view:get_items_list()
+  if #items ~= #self.names then
+    self:refresh()
+  else
+    for index, item in ipairs(items) do
+      if self.names[index] ~= item.name or self.placements[item.name] ~= status_column(item) then
+        self:refresh()
+        break
+      end
+    end
+  end
+  local gap, font = style.padding.x / 2, self:get_font()
+  if self.layout_width == self.size.x and self.layout_scale == SCALE
+    and self.layout_font == font and self.layout_font_size == font:get_size()
+  then return true end
+  self.layout_width, self.layout_scale = self.size.x, SCALE
+  self.layout_font, self.layout_font_size = font, font:get_size()
+  local width = math.max(0, (self.size.x - 2 * gap) / 3)
+  local height = 8 * (font:get_height() + style.padding.y)
+  for index, column in ipairs(status_columns) do
+    local list = self.lists[column.key]
+    local x = (index - 1) * (width + gap)
+    list:set_position(x, 0)
+    list:set_size(width, height)
+    list:set_visible_rows()
+  end
+
+  -- Leave an extra gap between placement and ordering actions.
+  local function size_buttons(compact)
+    local total = 0
+    for _, action in ipairs(status_actions) do
+      local button = self.buttons[action.key]
+      button:set_label(compact and (action.compact or "") or action.label)
+      total = total + button:get_width() + gap
+    end
+    return total
+  end
+  local total = size_buttons(false)
+  if total > self.size.x then total = size_buttons(true) end
+  local x = (self.size.x - total) / 2
+  for _, action in ipairs(status_actions) do
+    local button = self.buttons[action.key]
+    if action.key == "up" then x = x + gap end
+    button:set_position(x, height + style.padding.y)
+    x = x + button:get_width() + gap
+  end
+  self.size.y = self.buttons.left:get_bottom()
+  return true
+end
+
 ---Rebuild only a custom setting list, retaining its filter and valid scroll.
 ---@param list widget.widgetlist
 ---@param option settings.option
@@ -2227,6 +2447,8 @@ local function refresh_control(widget, font_value)
     for _, item in ipairs(value or {}) do widget:add_item(item) end
   elseif widget:is(WidgetList) then
     populate_widget_list(widget, option, value)
+  elseif widget:is(StatusItems) then
+    widget:refresh()
   elseif widget:is(FontsList) then
     widget.list:clear()
     for _, font in ipairs(value and value.fonts or {}) do widget:add_font(font) end
@@ -2376,6 +2598,11 @@ local function add_control(pane, option, context)
       settings.show_config(option.title or option.label, option.spec, context)
     end
     widget = button
+    found = true
+
+  elseif option.type == StatusItems then
+    heading = add_heading()
+    widget = StatusItems(pane)
     found = true
 
   elseif option.type == settings.type.LIST_STRINGS then
@@ -2930,9 +3157,8 @@ local function layout_settings_childs(childs, width)
       if child:is(Line) then
         x = 0
       elseif
-        child:is(ItemsList) or child:is(WidgetList) or child:is(FilePicker)
-        or
-        child:is(TextBox) or child:is(Container)
+        child:is(ItemsList) or child:is(WidgetList) or child:is(StatusItems)
+        or child:is(FilePicker) or child:is(TextBox) or child:is(Container)
       then
         child:set_size(width - 20)
       end
@@ -3222,6 +3448,18 @@ function core.run()
 
   -- merge custom settings into config
   merge_settings()
+
+  -- Register late plugin items at their original positions before applying
+  -- overrides, so Reset also restores the order around them.
+  local add_item = core.status_view.add_item
+  function core.status_view:add_item(options)
+    local placements = settings.get(status_items_path)
+    if not placements or not next(placements) then return add_item(self, options) end
+    restore_status_items()
+    local item = add_item(self, options)
+    apply_status_items(placements)
+    return item
+  end
 
   ---@type settings.ui
   settings.ui = Settings()
