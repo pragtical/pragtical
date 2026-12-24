@@ -112,20 +112,16 @@ end
 
 
 function core.add_project(project)
-  project = type(project) == "string" and Project(common.normalize_volume(project)) or project
-  local duplicate = false
-  for _, cproject in ipairs(core.projects) do
-    if project.path == cproject.path then
-      duplicate = true
-      project = cproject
-      core.warn("The project '%s' is already loaded.", common.basename(project.path))
-      break
+  local path = type(project) == "string" and common.normalize_volume(project) or project.path
+  for _, existing in ipairs(core.projects) do
+    if path == existing.path then
+      core.warn("The project '%s' is already loaded.", common.basename(path))
+      return existing
     end
   end
-  if not duplicate then
-    table.insert(core.projects, project)
-    core.redraw = true
-  end
+  if type(project) == "string" then project = Project(path) end
+  table.insert(core.projects, project)
+  core.redraw = true
   return project
 end
 
@@ -230,43 +226,45 @@ function core.open_project(project)
 end
 
 
----Get project for currently opened DocView or given filename path.
----If the given path does not belongs to any of the opened projects a new
----project object will be created and returned using the directory of the
----given filename path.
+---Find the first open project containing a file.
+---@param filename string
+---@return core.project?
+function core.find_project(filename)
+  for _, project in ipairs(core.projects) do
+    if project:path_belongs_to(filename) then return project end
+  end
+end
+
+
+---Resolve the project directory without constructing a project for external files.
+---@param filename? string
+---@return string? path
+---@return core.project? project Open project, if any.
+---@return boolean belongs False when falling back to the root project.
+function core.current_project_path(filename)
+  if not filename and core.active_view:extends(DocView) and core.active_view.doc then
+    filename = core.active_view.doc.abs_filename
+  end
+  if filename then
+    local project = core.find_project(filename)
+    if project then return project.path, project, true end
+    if system.get_file_info(filename) then return common.dirname(filename), nil, true end
+  end
+  local root = core.projects[1]
+  return root and root.path, root, false
+end
+
+
+---Get the project for the active DocView or a given file. For an external
+---file, create a project rooted at the file's directory.
 ---@param filename? string
 ---@return core.project? project
 ---@return boolean is_open The returned project is open
 ---@return boolean belongs The file belongs to the returned project
 function core.current_project(filename)
-  if not filename then
-    if
-      core.active_view:extends(DocView)
-      and
-      core.active_view.doc and core.active_view.doc.abs_filename
-    then
-      filename = core.active_view.doc.abs_filename
-    else
-      return core.projects[1], true, false
-    end
-  end
-  if #core.projects > 1 then
-    for _, project in ipairs(core.projects) do
-      if project:path_belongs_to(filename) then
-        return project, true, true
-      end
-    end
-  end
-  if core.projects[1] and core.projects[1]:path_belongs_to(filename) then
-    return core.projects[1], true, true
-  end
-  if not system.get_file_info(filename) then
-    return core.projects[1], true, false
-  end
-  local dirname = common.dirname(filename)
-  if dirname then
-    return Project(dirname), false, true
-  end
+  local path, project, belongs = core.current_project_path(filename)
+  if project or not belongs then return project, true, belongs end
+  if path then return Project(path), false, true end
 end
 
 
@@ -1294,10 +1292,8 @@ function core.set_active_view(view)
     and
     core.active_view.doc and core.active_view.doc.abs_filename
   then
-    local project = core.current_project(
-      core.active_view.doc.abs_filename
-    )
-    if project then system.chdir(project.path) end
+    local path = core.current_project_path(core.active_view.doc.abs_filename)
+    if path then system.chdir(path) end
   end
 end
 
@@ -1698,8 +1694,8 @@ function core.get_view_title(view)
   local project = core.projects[1]
   if view.get_filename and view:get_filename() then
     if view.doc.abs_filename then
-      local prj, is_open, belongs = core.current_project(view.doc.abs_filename)
-      if prj and is_open and belongs then
+      local prj = core.find_project(view.doc.abs_filename)
+      if prj then
         project = prj
         title = common.relative_path(project.path, view.doc.abs_filename)
         if view.doc:is_dirty() then title = title .. "*" end

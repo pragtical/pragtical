@@ -4703,8 +4703,7 @@ function MarkdownView:resolve_project_link(url)
   else
     local base_dir = self.path and common.dirname(self.path)
     if not base_dir then
-      local project = core.current_project(self.path)
-      base_dir = project and project.path or system.absolute_path(".")
+      base_dir = core.current_project_path(self.path) or system.absolute_path(".")
     end
     abs_target = system.absolute_path(base_dir .. PATHSEP .. target)
       or common.normalize_path(base_dir .. PATHSEP .. target)
@@ -4714,12 +4713,8 @@ function MarkdownView:resolve_project_link(url)
     return nil
   end
 
-  local project = core.current_project(self.path or abs_target)
-  if not (project and project.path) then
-    return nil
-  end
-
-  if not common.path_belongs_to(abs_target, project.path) then
+  local path = core.current_project_path(self.path or abs_target)
+  if not path or not common.path_belongs_to(abs_target, path) then
     return nil
   end
 

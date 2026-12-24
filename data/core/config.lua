@@ -135,6 +135,15 @@ config.force_scrollbar_status = false
 ---@type number
 config.file_size_limit = 10
 
+---Reuse completed project scans for faster file lookups.
+---Project Search and Replace request a fresh list and update the cache.
+---@type boolean
+config.project_files_cache = false
+
+---Minutes before a cached project file list expires.
+---@type number
+config.project_files_cache_expiration = 60
+
 ---Follow directory symlinks when indexing and searching project files.
 ---Links to individual files and explicitly opened folders are unaffected.
 ---

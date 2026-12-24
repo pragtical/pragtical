@@ -208,10 +208,8 @@ function StatusView:register_docview_items()
       local dv = core.active_view
       local filename
       if #core.projects > 1 and dv.doc.abs_filename then
-        local project, is_open, belongs = core.current_project(
-          dv.doc.abs_filename
-        )
-        if project and is_open and belongs then
+        local project = core.find_project(dv.doc.abs_filename)
+        if project then
           filename = {
             style.accent,
             common.basename(project.path),

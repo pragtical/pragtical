@@ -7,6 +7,7 @@ local config = require "core.config"
 local style = require "core.style"
 local ContextMenu = require "core.contextmenu"
 local DocView = require "core.docview"
+local Project = require "core.project"
 local Node = require "core.node"
 local Widget = require "widget"
 local Button = require "widget.button"
@@ -399,93 +400,86 @@ function ResultsView:get_name()
 end
 
 
----File searching thread function that uses worker threads to perform
----multi-file searching.
----@param tid integer
----@param options table<string,string>
-local function files_search_thread(tid, options)
-  local commons = require "core.common"
-  tid = math.floor(tid)
-
-  local text = options.text
-  local search_type = options.search_type or "plain"
-  local insensitive = options.insensitive or false
-  local whole = options.whole_word or false
-  local path = options.path
-  local pathsep = options.pathsep or "/"
-  local ignore_files = options.ignore_files or {}
-  local workers = options.workers or 2
-  local file_size_limit = options.file_size_limit or (10 * 1e6)
-  local includes = options.includes
-  local excludes = options.excludes
-  local roots = options.roots or {
-    {
-      path = options.path,
-      name = commons.basename(options.path or "")
-    }
-  }
-
-  ---Check if the given file path matches against the given list of patterns.
-  ---@param file_path string
-  ---@param patterns? table<integer,string>
-  ---@param info system.fileinfo
-  ---@param negate? boolean
-  ---@return boolean matches
-  local function path_match(file_path, patterns, info, negate)
-    if not patterns then return false end
-    for _, pattern in ipairs(patterns) do
-      if file_path:find(pattern, 1, false) then
+---Check if the given file path matches against the given list of patterns.
+---@param file_path string
+---@param patterns? table<integer,string>
+---@param directory boolean
+---@param negate? boolean
+---@return boolean matches
+local function path_match(file_path, patterns, directory, negate)
+  if not patterns then return false end
+  for _, pattern in ipairs(patterns) do
+    if file_path:find(pattern, 1, false) then
+      return true
+    elseif directory then
+      if pattern:find("^%.%*", 2, false) then
         return true
-      elseif info.type == "dir" then
-        if pattern:find("^%.%*", 2, false) then
-          return true
-        elseif not negate then
-          local paths = {}
-          for p in file_path:gmatch("[^"..PATHSEP.."]+") do
-            table.insert(paths, p)
-          end
-          for i, _ in ipairs(paths) do
-            local pre_path = table.concat(paths, PATHSEP, 1, i)
-            if
-              pattern:find(
-                "^"..pre_path..PATHSEP,
-                2,
-                false
-              )
-              or
-              pattern:find(
-                "^"..pre_path.."%$",
-                2,
-                false
-              )
-            then
-              return true
-            end
+      elseif not negate then
+        local paths = {}
+        for p in file_path:gmatch("[^"..PATHSEP.."]+") do
+          table.insert(paths, p)
+        end
+        for i, _ in ipairs(paths) do
+          local pre_path = table.concat(paths, PATHSEP, 1, i)
+          if
+            pattern:find(
+              "^"..pre_path..PATHSEP,
+              2,
+              false
+            )
+            or
+            pattern:find(
+              "^"..pre_path.."%$",
+              2,
+              false
+            )
+          then
+            return true
           end
         end
       end
     end
-    return false
   end
+  return false
+end
 
-  ---A thread that waits for filenames to search the given text. If the given
-  ---filename is "{{stop}}" then the thread will finish and exit.
-  ---@param tid number The id of the main thread pool
-  ---@param id number The id given to the thread
-  ---@param text string The text or regex to search
-  ---@param search_type '"plain"' | '"regex"'
-  ---@param insensitive boolean
-  ---@param whole boolean
-  ---@return integer status_code
-  local function worker_find_in_file(
-    tid, id, text, search_type, insensitive, whole
-  )
-    tid = math.floor(tid)
-    id = math.floor(id)
-    local results_channel = thread.get_channel("projectsearch_results"..tid..":"..id)
-    local filename_channel = thread.get_channel("projectsearch_fname"..tid..":"..id)
-    local stop_channel = thread.get_channel("projectsearch_stop"..tid..":"..id)
 
+-- Apply search-specific filters after enumeration so even a filtered search
+-- refreshes the complete project cache. Siblings share their directory check.
+local function make_filter(includes, excludes)
+  if not includes and not excludes then return end
+  local previous, allowed
+  return function(relative)
+    if includes and not path_match(relative, includes, false)
+      or excludes and path_match(relative, excludes, false, true)
+    then return false end
+    local dir = common.dirname(relative)
+    if not dir then return true end
+    if dir ~= previous then
+      previous, allowed = dir, true
+      while dir do
+        if includes and not path_match(dir, includes, true)
+          or excludes and path_match(dir, excludes, true, true)
+        then
+          allowed = false
+          break
+        end
+        dir = common.dirname(dir)
+      end
+    end
+    return allowed
+  end
+end
+
+
+---Search the files supplied by the editor until the queue is closed.
+local function worker_find_in_file(tid, id, text, search_type, insensitive, whole)
+  tid, id = math.floor(tid), math.floor(id)
+  local results_channel = thread.get_channel("projectsearch_results"..tid..":"..id)
+  local filename_channel = thread.get_channel("projectsearch_fname"..tid..":"..id)
+  local stop_channel = thread.get_channel("projectsearch_stop"..tid)
+  local done = thread.get_channel("projectsearch_done"..tid)
+  local ok, err = pcall(function()
     local re = nil
     if search_type == "regex" then
       if insensitive then
@@ -580,152 +574,11 @@ local function files_search_thread(tid, options)
       filename_channel:pop()
       file_entry = filename_channel:wait()
     end
-    if stop then
-      results_channel:clear()
-      filename_channel:clear()
-      stop_channel:clear()
-    end
-    return 0
-  end
-
-  ---Wait for a list of workers to finish
-  ---@param list thread.Thread[]
-  local function workers_wait(list)
-    for _, worker in ipairs(list) do worker:wait() end
-  end
-
-  -- channel used to inform the status of searching to coroutine
-  -- the current dir/file index been searched is sent or "finished" on end
-  local channel_status = thread.get_channel("projectsearch_status"..tid)
-
-  -- channel to monitor if the finding of should should be stopped.
-  local channel_stop = thread.get_channel("projectsearch_stop"..tid)
-
-  local count = 0
-  ---@type thread.Thread[]
-  local workers_list = {}
-  ---@type thread.Channel[]
-  local result_channels = {}
-  ---@type thread.Channel[]
-  local filename_channels = {}
-  local stop_channels = {}
-
-  local function finish_workers(cancelled)
-    for id = 1, #workers_list do
-      if cancelled then stop_channels[id]:push("stop") end
-      filename_channels[id]:push("{{stop}}")
-    end
-    workers_wait(workers_list)
-  end
-
-  workers = workers or math.ceil(thread.get_cpu_count() / 2) + 1
-  for id=1, workers, 1 do
-    table.insert(
-      filename_channels,
-      thread.get_channel("projectsearch_fname"..tid..":"..id)
-    )
-    table.insert(
-      result_channels,
-      thread.get_channel("projectsearch_results"..tid..":"..id)
-    )
-    stop_channels[id] = thread.get_channel("projectsearch_stop"..tid..":"..id)
-    local worker, err = thread.create(
-      "pswrk"..tid..id, -- projectsearch worker
-      worker_find_in_file,
-      tid,
-      id,
-      text,
-      search_type,
-      insensitive,
-      whole
-    )
-    if not worker then
-      finish_workers(true)
-      channel_status:clear()
-      channel_status:push({ error = err or "could not create search worker" })
-      return 1
-    end
-    workers_list[id] = worker
-  end
-
-  local stop = false
-  local current_worker = 1
-  for _, root_data in ipairs(roots) do
-    local root = root_data.path
-    local followed = options.follow_symlinks and {}
-    local directories = {""}
-    while #directories > 0 do
-      for didx, directory in ipairs(directories) do
-        local dir_path = ""
-
-        if directory ~= "" then
-          dir_path = root .. pathsep .. directory
-          directory = directory .. pathsep
-        else
-          dir_path = root
-        end
-
-        local files = system.list_dir(dir_path)
-
-        if files then
-          for _, file in ipairs(files) do
-            local file_path = dir_path .. pathsep .. file
-            local info = system.get_file_info(file_path)
-            count = count + 1
-            if
-              info and not commons.match_ignore_rule(
-                directory..file, info, ignore_files
-              ) and (
-                not includes or path_match(directory..file, includes, info)
-              ) and (
-                not excludes or not path_match(directory..file, excludes, info, true)
-              )
-            then
-              if info.type == "dir"
-                and (not info.symlink or commons.follow_symlink(file_path, followed))
-              then
-                table.insert(directories, directory .. file)
-              elseif info.type == "file" and info.size <= file_size_limit then
-                local display_path
-                if root_data.display_prefix then
-                  display_path = root_data.display_prefix
-                    .. pathsep
-                    .. commons.relative_path(root, file_path)
-                end
-                filename_channels[current_worker]:push({
-                  path = file_path,
-                  display_path = display_path
-                })
-                current_worker = current_worker + 1
-                if current_worker > workers then current_worker = 1 end
-              end
-            end
-          end
-        end
-        table.remove(directories, didx)
-        break
-      end
-
-      stop = channel_stop:first() == "stop"
-      if not stop then
-        channel_status:clear()
-        channel_status:push(count)
-      else
-        break
-      end
-    end
-    if stop then break end
-  end
-
-  finish_workers(stop)
-  channel_status:clear()
-  channel_status:push(stop and "cancelled" or "finished")
-
-  collectgarbage("collect")
+  end)
+  done:push(ok and true or tostring(err))
 end
 
 
----Sync results found on the files_search_thread into the results list.
 ---@param self plugins.projectsearch.resultsview
 ---@param result_channels thread.Channel[]
 local function worker_threads_add_results(self, result_channels)
@@ -755,16 +608,95 @@ local function worker_threads_add_results(self, result_channels)
 end
 
 
----Send stop signal to find files thread and find in file workers.
----@param files_stop_channel thread.Channel
----@param workers_stop_channel thread.Channel[]
----@param filename_channels thread.Channel[]
-local function worker_threads_stop(files_stop_channel, workers_stop_channel, filename_channels)
-  files_stop_channel:push("stop")
-  for id, channel_stop in ipairs(workers_stop_channel) do
-    channel_stop:push("stop")
-    filename_channels[id]:push("{{stop}}")
+---Feed fresh project paths to the content workers from the editor coroutine.
+local function search_files(self, tid, options)
+  local workers, filenames, results = {}, {}, {}
+  local stop = thread.get_channel("projectsearch_stop"..tid)
+  local done = thread.get_channel("projectsearch_done"..tid)
+  local filter = make_filter(options.includes, options.excludes)
+  local budget = common.clamp(core.co_max_time / 2, 0.001, 0.003)
+  local deadline = system.get_time() + budget
+
+  local function pause()
+    core.redraw = true
+    coroutine.yield()
+    deadline = system.get_time() + budget
   end
+
+  local function collect_results()
+    if not self.is_global then
+      local node = core.root_view:get_active_node_default()
+      if not node:get_view_idx(self) then self.stop = true end
+    end
+    while not self.stop and worker_threads_add_results(self, results) do
+      if system.get_time() >= deadline then break end
+    end
+  end
+
+  local function progress()
+    -- Keep the filename queues bounded when reading files is slower than scanning.
+    while true do
+      collect_results()
+      if self.stop or done:first() then return false end
+      local pending = self.total_files - self.total_files_processed
+      if pending < 4096 and system.get_time() < deadline then return true end
+      pause()
+    end
+  end
+
+  local ok, err = pcall(function()
+    for id = 1, options.workers do
+      filenames[id] = thread.get_channel("projectsearch_fname"..tid..":"..id)
+      results[id] = thread.get_channel("projectsearch_results"..tid..":"..id)
+      local worker, message = thread.create("pswrk"..tid..":"..id, worker_find_in_file,
+        tid, id, options.text, options.search_type, options.insensitive, options.whole_word)
+      if not worker then error(message or "could not create search worker", 0) end
+      workers[id] = worker
+      if system.get_time() >= deadline then pause() end
+    end
+
+    local current = 1
+    for _, project in ipairs(options.roots) do
+      if self.stop or done:first() then break end
+      local prefix = #options.roots > 1 and project.name .. PATHSEP
+      for batch in project:files {
+        fresh = true, path_batches = true, on_progress = progress
+      } do
+        for _, relative in ipairs(batch) do
+          if not filter or filter(relative) then
+            local path = project.path .. PATHSEP .. relative
+            local entry = prefix and { path = path, display_path = prefix .. relative } or path
+            assert(filenames[current]:push(entry))
+            self.total_files = self.total_files + 1
+            current = current % #workers + 1
+          end
+        end
+      end
+    end
+  end)
+
+  -- Always wake idle workers, including on cancellation or partial startup.
+  -- Wait for completion messages before joining so slow I/O never blocks the UI.
+  for id = 1, #workers do filenames[id]:push("{{stop}}") end
+  local remaining = #workers
+  while remaining > 0 do
+    if (self.stop or not ok) and not stop:first() then stop:push("stop") end
+    local status = done:first()
+    if status then
+      done:pop()
+      remaining = remaining - 1
+      if status ~= true then ok, err = false, status end
+    else
+      if ok then collect_results() end
+      pause()
+    end
+  end
+  for _, worker in ipairs(workers) do worker:wait() end
+  if not ok then return nil, err end
+  while not self.stop and worker_threads_add_results(self, results) do
+    if system.get_time() >= deadline then pause() end
+  end
+  return not self.stop
 end
 
 
@@ -802,30 +734,19 @@ local function parse_filters(self, filters)
 end
 
 ---@param path? string
----@return table[] roots
+---@return core.project[] roots
 ---@return boolean multiple_projects
 ---@return string? base_dir
 local function get_search_roots(path)
   if path then
-    return {{ path = path, name = common.basename(path) }}, false, path
-  end
-
-  local roots = {}
-  for _, project in ipairs(core.projects) do
-    table.insert(roots, {
-      path = project.path,
-      name = project.name or common.basename(project.path)
-    })
-  end
-
-  local multiple_projects = #roots > 1
-  if multiple_projects then
-    for _, root in ipairs(roots) do
-      root.display_prefix = root.name
+    for _, project in ipairs(core.projects) do
+      if project.path == path then return { project }, false, path end
     end
+    return { Project(path) }, false, path
   end
 
-  return roots, multiple_projects, roots[1] and roots[1].path or nil
+  local roots = { table.unpack(core.projects) }
+  return roots, #roots > 1, roots[1] and roots[1].path or nil
 end
 
 ---Start the search procedure and worker threads.
@@ -864,78 +785,17 @@ function ResultsView:begin_search(path, text, search_type, insensitive, whole_wo
   threaded_search_id = threaded_search_id + 1
   local tid = threaded_search_id
   core.add_thread(function()
-    local workers = config.plugins.projectsearch.threading.workers
-    local result_channels, stop_channels, filename_channels = {}, {}, {}
-    for id = 1, workers do
-      result_channels[id] = thread.get_channel("projectsearch_results"..tid..":"..id)
-      stop_channels[id] = thread.get_channel("projectsearch_stop"..tid..":"..id)
-      filename_channels[id] = thread.get_channel("projectsearch_fname"..tid..":"..id)
-    end
-    local channel_status = thread.get_channel("projectsearch_status"..tid)
-    local channel_stop = thread.get_channel("projectsearch_stop"..tid)
-    local search_thread, err = thread.create(
-      "pspool"..tid,
-      files_search_thread,
-      tid,
-      {
-        text = text,
-        search_type = search_type,
-        insensitive = insensitive,
-        whole_word = whole_word,
-        path = base_dir,
-        roots = roots,
-        pathsep = PATHSEP,
-        ignore_files = core.get_ignore_file_rules(),
-        follow_symlinks = config.follow_symlinks,
-        workers = workers,
-        file_size_limit = config.file_size_limit * 1e6,
-        includes = parse_filters(self, self.includes_text:get_text()),
-        excludes = parse_filters(self, self.excludes_text:get_text())
-      }
-    )
-    if not search_thread then
-      self.searching = false
-      self.end_time = system.get_time()
-      core.error("Could not start project search: %s", err)
-      return
-    end
-    local status = channel_status:first()
-    local stopping = false
-    while type(status) ~= "string" and type(status) ~= "table" do
-      if type(status) == "number" then
-        self.total_files = status
-      end
-      -- add some of the results found
-      if not self.stop then worker_threads_add_results(self, result_channels) end
-      coroutine.yield()
-      core.redraw = true
-      if not self.stop and not self.is_global then
-        local node = core.root_view:get_active_node_default()
-        local found = false
-        for _, view in ipairs(node.views) do
-          if view == self then
-            found = true
-            break
-          end
-        end
-        if not found then self.stop = true end
-      end
-      if self.stop and not stopping then
-        worker_threads_stop(channel_stop, stop_channels, filename_channels)
-        stopping = true
-      end
-      status = channel_status:first()
-    end
-    channel_status:clear()
-    if type(status) == "table" then
-      core.error("Project search failed: %s", status.error)
-    elseif not self.stop then
-      -- add any remaining results
-      while worker_threads_add_results(self, result_channels) do end
-    end
-    -- The coordinator reports completion only after joining its workers.
-    search_thread:wait()
-    -- the search was completed
+    local _, err = search_files(self, tid, {
+      text = text,
+      search_type = search_type,
+      insensitive = insensitive or false,
+      whole_word = whole_word or false,
+      roots = roots,
+      workers = config.plugins.projectsearch.threading.workers,
+      includes = parse_filters(self, self.includes_text:get_text()),
+      excludes = parse_filters(self, self.excludes_text:get_text())
+    })
+    if err then core.error("Project search failed: %s", err) end
     self.searching = false
     if not self.queue_search then
       self.brightness = 100
@@ -1628,7 +1488,7 @@ end
 projectsearch.ResultsView = ResultsView
 
 projectsearch._test = {
-  files_search_thread = files_search_thread,
+  search_files = search_files,
   get_search_roots = get_search_roots
 }
 
