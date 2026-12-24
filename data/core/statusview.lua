@@ -6,6 +6,7 @@ local style = require "core.style"
 local DocView = require "core.docview"
 local CommandView = require "core.commandview"
 local LogView = require "core.logview"
+local NotificationView = require "core.notificationview"
 local ImageView = require "core.imageview"
 local View = require "core.view"
 local Object = require "core.object"
@@ -29,8 +30,9 @@ local Object = require "core.object"
 ---@field items core.statusview.item[] All registered items
 ---@field active_items core.statusview.item[] Currently visible items that pass predicates
 ---@field hovered_item core.statusview.item Item currently under mouse cursor
----@field message_timeout number Timestamp when current message expires
----@field message core.statusview.styledtext Current temporary message content
+---@field message_timeout number Timestamp when the inline message expires
+---@field message? {icon: string, icon_color: renderer.color, text: string} Current inline message
+---@field notification? core.notificationview Temporary group of status messages
 ---@field tooltip_mode boolean Whether persistent tooltip is active
 ---@field tooltip core.statusview.styledtext Persistent tooltip content
 ---@field tooltip_view? core.statusview.tooltip_view Reusable floating item tooltip companion
@@ -169,7 +171,6 @@ end
 function StatusView:new()
   StatusView.super.new(self)
   self.message_timeout = 0
-  self.message = nil
   self.tooltip_mode = false
   self.tooltip = {}
   self.items = {}
@@ -619,19 +620,22 @@ function StatusView:show_items(names)
 end
 
 
----Display a temporary message in the status bar.
+---Display a temporary message above or in the status bar.
 ---Message duration is controlled by `config.message_timeout`.
 ---@param icon string Icon character to display
 ---@param icon_color renderer.color Icon color
 ---@param text string Message text
 function StatusView:show_message(icon, icon_color, text)
   if not self.visible or self.hide_messages then return end
-  self.message = {
-    icon = icon,
-    icon_color = icon_color,
-    text = text
-  }
-  self.message_timeout = system.get_time() + config.message_timeout
+  if config.inline_messages then
+    self.hovered_item = {}
+    self.message = { icon = icon, icon_color = icon_color, text = text }
+    self.message_timeout = system.get_time() + config.message_timeout
+    core.redraw = true
+  else
+    if not self.notification then self.notification = NotificationView(self) end
+    self.notification:add(icon, icon_color, text)
+  end
 end
 
 
@@ -639,6 +643,10 @@ end
 ---@param enable boolean True to show messages, false to hide them
 function StatusView:display_messages(enable)
   self.hide_messages = not enable
+  if not enable then
+    self.message = nil
+    if self.notification then self.notification:hide_floating() end
+  end
 end
 
 
@@ -1105,7 +1113,7 @@ end
 
 
 ---Handle mouse button press events.
----Clicking on active message opens log view. Left-click enables panel dragging when content overflows.
+---Clicking an inline message opens the log. Otherwise, allow dragging overflowing panels.
 ---@param button string Mouse button identifier
 ---@param x number Mouse x coordinate
 ---@param y number Mouse y coordinate
@@ -1114,23 +1122,13 @@ end
 function StatusView:on_mouse_pressed(button, x, y, clicks)
   if not self.visible then return end
   core.set_active_view(core.last_active_view)
-  if
-    system.get_time() < self.message_timeout
-    and
-    not core.active_view:is(LogView)
-  then
-    command.perform "core:open-log"
-  else
-    if y >= self.position.y and button == "left" and clicks == 1 then
-      self.position.dx = x
-      if
-        self.r_left_width > self.left_width
-        or
-        self.r_right_width > self.right_width
-      then
-        self.dragged_panel = self:get_hovered_panel(x, y)
-        self.cursor = "hand"
-      end
+  if self.message then
+    if not core.active_view:is(LogView) then command.perform "core:open-log" end
+  elseif y >= self.position.y and button == "left" and clicks == 1 then
+    self.position.dx = x
+    if self.r_left_width > self.left_width or self.r_right_width > self.right_width then
+      self.dragged_panel = self:get_hovered_panel(x, y)
+      self.cursor = "hand"
     end
   end
   return true
@@ -1255,19 +1253,21 @@ function StatusView:update()
     self.size.y = height
   end
 
-  local message_visible = self.message and system.get_time() < self.message_timeout
-  if message_visible then
-    self.scroll.to.y = self.size.y
-    core.request_update(self.message_timeout - system.get_time())
-  else
-    self.scroll.to.y = 0
+  if self.notification and config.inline_messages then
+    self.notification:hide_floating()
   end
-
+  if self.message then
+    local remaining = self.message_timeout - system.get_time()
+    if config.inline_messages and remaining > 0 then
+      core.request_update(remaining)
+    else
+      self.message = nil
+      core.redraw = true
+    end
+  end
+  self.scroll.to.y = self.message and self.size.y or 0
   StatusView.super.update(self)
-
-  if not message_visible then
-    self:update_active_items()
-  end
+  if not self.message then self:update_active_items() end
 end
 
 
@@ -1303,10 +1303,9 @@ function StatusView:draw()
 
   self:draw_background(style.background2)
 
-  if self.message and system.get_time() <= self.message_timeout then
+  if self.message then
     self:draw_items(get_rendered_message(self), false, 0, self.size.y)
   else
-    if self.message then self.message = nil end
     if self.tooltip_mode then
       self:draw_items(self.tooltip)
     end
