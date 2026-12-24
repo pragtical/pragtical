@@ -467,14 +467,17 @@ end
 ---@param path string
 ---@param info system.fileinfo
 ---@param ignore_rules core.ignore_file_rule[]
+---@param basename? string Filename if already known during a directory scan.
 ---@return boolean
-function common.match_ignore_rule(path, info, ignore_rules)
-  local basename = common.basename(path)
-  -- replace '\' with '/' for Windows where PATHSEP = '\'
-  path = PLATFORM == "Windows" and path:gsub("\\", "/") or path
-  local fullname = "/" .. path
+function common.match_ignore_rule(path, info, ignore_rules, basename)
+  basename = basename or common.basename(path)
+  local fullname
   for _, compiled in ipairs(ignore_rules) do
-    local test = compiled.use_path and fullname or basename
+    local test = basename
+    if compiled.use_path then
+      fullname = fullname or "/" .. (PLATFORM == "Windows" and path:gsub("\\", "/") or path)
+      test = fullname
+    end
     if compiled.match_dir then
       if info.type == "dir" and string.match(test .. "/", compiled.pattern) then
         return true
@@ -486,6 +489,22 @@ function common.match_ignore_rule(path, info, ignore_rules)
     end
   end
   return false
+end
+
+
+---Apply project size and ignore rules to a directory entry.
+---@param info system.fileinfo?
+---@param relative string
+---@param basename string?
+---@param rules core.ignore_file_rule[]?
+---@param size_limit number
+---@return core.project.fileinfo|false
+function common.filter_project_file(info, relative, basename, rules, size_limit)
+  if not info or not info.type then return false end
+  if info.type == "file" and info.size > size_limit * 1e6 then return false end
+  if rules and common.match_ignore_rule(relative, info, rules, basename) then return false end
+  info.filename = relative
+  return info
 end
 
 

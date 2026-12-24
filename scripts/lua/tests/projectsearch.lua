@@ -38,26 +38,15 @@ local function write_file(path, content)
   file:close()
 end
 
-local function collect_worker_results(tid, workers)
+local function search_view()
   local files = {}
-  for id = 1, workers do
-    local channel = thread.get_channel("projectsearch_results"..tid..":"..id)
-    local value = channel:first()
-    while value ~= nil do
-      if type(value) == "table" then
-        for _, result in ipairs(value) do
-          files[#files + 1] = {
-            path = result[1],
-            display_path = result[3],
-            lines = result[2]
-          }
-        end
-      end
-      channel:pop()
-      value = channel:first()
-    end
-  end
-  return files
+  local view = {
+    is_global = true, total_files = 0, total_files_processed = 0,
+    results_list = { add_file = function(_, path, lines, _, display_path)
+      files[#files + 1] = { path = path, lines = lines, display_path = display_path }
+    end }
+  }
+  return view, files
 end
 
 local function path_is_in_test_root(context, path)
@@ -250,6 +239,7 @@ test.describe("projectsearch", function()
     context.old_position = config.plugins.projectsearch.position
     context.old_live_search = config.plugins.projectsearch.live_search
     context.old_workers = config.plugins.projectsearch.threading.workers
+    context.old_file_cache = config.project_files_cache
     context.old_transitions = config.transitions
     context.old_animation_type, context.old_animation_rate = config.animation_type, config.animation_rate
     context.old_fps, context.old_core_fps = config.fps, core.fps
@@ -301,6 +291,7 @@ test.describe("projectsearch", function()
     end
     config.plugins.projectsearch.live_search = context.old_live_search
     config.plugins.projectsearch.threading.workers = context.old_workers
+    config.project_files_cache = context.old_file_cache
     if context.old_scale then
       scale.set(context.old_scale)
       for _, saved in ipairs(context.scale_values) do saved[1][saved[2]] = saved[3] end
@@ -339,9 +330,9 @@ test.describe("projectsearch", function()
     test.equal(multiple, true)
     test.equal(base_dir, context.project_a)
     test.equal(roots[1].path, context.project_a)
-    test.equal(roots[1].display_prefix, "alpha")
+    test.equal(roots[1], core.projects[1])
     test.equal(roots[2].path, context.project_b)
-    test.equal(roots[2].display_prefix, "beta")
+    test.equal(roots[2], core.projects[2])
   end)
 
   test.test("uses one root when an explicit path is provided", function(context)
@@ -353,7 +344,7 @@ test.describe("projectsearch", function()
     test.equal(multiple, false)
     test.equal(base_dir, context.project_b)
     test.equal(roots[1].path, context.project_b)
-    test.equal(roots[1].display_prefix, nil)
+    test.equal(roots[1], core.projects[2])
   end)
 
   test.test("single project default keeps root-project behavior", function(context)
@@ -365,55 +356,61 @@ test.describe("projectsearch", function()
     test.equal(multiple, false)
     test.equal(base_dir, context.project_a)
     test.equal(roots[1].path, context.project_a)
-    test.equal(roots[1].display_prefix, nil)
+    test.equal(roots[1], core.projects[1])
   end)
 
   test.test("worker searches multiple project roots", function(context)
+    config.project_files_cache = true
+    for _ in core.projects[1]:files() do end
+    write_file(join_path(context.project_a, "src", "other.lua"), "needle\n")
+    write_file(join_path(context.project_a, "fresh.txt"), "needle\n")
+    write_file(join_path(context.project_b, "lib", "excluded.txt"), "needle\n")
     local tid = 500000 + system.get_process_id()
-    local workers = 1
+    local view, files = search_view()
     local roots = projectsearch._test.get_search_roots()
 
-    projectsearch._test.files_search_thread(tid, {
+    local ok, err = projectsearch._test.search_files(view, tid, {
       text = "needle",
       search_type = "plain",
       insensitive = false,
       whole_word = false,
-      pathsep = PATHSEP,
-      ignore_files = {},
-      workers = workers,
-      file_size_limit = config.file_size_limit * 1e6,
+      includes = { "^.*%.txt$" },
+      excludes = { "excluded%.txt$" },
+      workers = 2,
       roots = roots
     })
 
-    local files = collect_worker_results(tid, workers)
+    test.ok(ok, err)
+    test.equal(view.total_files_processed, 5)
+    test.equal(#roots[1].file_cache.files, 4)
+    test.equal(#roots[2].file_cache.files, 3)
     table.sort(files, function(a, b) return a.display_path < b.display_path end)
 
-    test.equal(#files, 2)
-    test.equal(files[1].display_path, "alpha" .. PATHSEP .. "src" .. PATHSEP .. "one.txt")
-    test.equal(files[2].display_path, "beta" .. PATHSEP .. "lib" .. PATHSEP .. "two.txt")
-    test.equal(files[1].lines[1][2], 1)
-    test.equal(files[1].lines[1][3][1].col1, 1)
-    test.equal(files[1].lines[1][3][1].col2, 6)
+    test.equal(#files, 3)
+    test.equal(files[1].display_path, "alpha" .. PATHSEP .. "fresh.txt")
+    test.equal(files[2].display_path, "alpha" .. PATHSEP .. "src" .. PATHSEP .. "one.txt")
+    test.equal(files[3].display_path, "beta" .. PATHSEP .. "lib" .. PATHSEP .. "two.txt")
+    test.equal(files[1].lines[1].line, 1)
+    test.equal(files[1].lines[1].positions[1].col1, 1)
+    test.equal(files[1].lines[1].positions[1].col2, 6)
   end)
 
   test.test("cancelled searches wake and join idle workers", function(context)
     for iteration = 1, 5 do
       local tid = 600000 + iteration
-      local stop = thread.get_channel("projectsearch_stop" .. tid)
-      local status = thread.get_channel("projectsearch_status" .. tid)
-      stop:push("stop")
+      local view = search_view()
+      view.stop = true
       local created = {}
       thread.create = function(...)
         local worker = assert(context.old_thread_create(...))
         created[#created + 1] = worker
         return worker
       end
-      projectsearch._test.files_search_thread(tid, {
-        text = "needle", search_type = "plain", pathsep = PATHSEP,
-        ignore_files = {}, workers = 6, file_size_limit = 1e6,
-        roots = {{path = context.project_b}}
+      local ok = projectsearch._test.search_files(view, tid, {
+        text = "needle", search_type = "plain", workers = 6,
+        roots = {core.projects[2]}
       })
-      test.equal(status:first(), "cancelled")
+      test.equal(ok, false)
       test.equal(#created, 6)
       for _, worker in ipairs(created) do
         test.is_nil(worker:get_id(), "worker was not joined before completion")
@@ -423,19 +420,18 @@ test.describe("projectsearch", function()
 
   test.test("worker creation failure cleans up previously started workers", function(context)
     local tid = 700000
-    local status = thread.get_channel("projectsearch_status" .. tid)
+    local view = search_view()
     local first
     thread.create = function(...)
       if first then return nil, "injected creation failure" end
       first = assert(context.old_thread_create(...))
       return first
     end
-    projectsearch._test.files_search_thread(tid, {
-      text = "needle", search_type = "plain", pathsep = PATHSEP,
-      ignore_files = {}, workers = 3, file_size_limit = 1e6,
-      roots = {{path = context.project_b}}
+    local _, err = projectsearch._test.search_files(view, tid, {
+      text = "needle", search_type = "plain", workers = 3,
+      roots = {core.projects[2]}
     })
-    test.equal(status:first().error, "injected creation failure")
+    test.equal(err, "injected creation failure")
     test.is_nil(first:get_id())
   end)
 

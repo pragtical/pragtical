@@ -258,6 +258,27 @@ settings.add("General",
       end
     },
     {
+      label = "Cache Project Files",
+      description = "Caching increases RAM usage and speeds up file lookups. "
+        .. "Project Search and Replace scan the filesystem and refresh the cache.",
+      path = "project_files_cache",
+      type = settings.type.TOGGLE,
+      default = false,
+      on_apply = function(enabled)
+        if not enabled then
+          for _, project in ipairs(core.projects) do project:clear_file_cache() end
+        end
+      end
+    },
+    {
+      label = "Project Files Cache Expiration",
+      description = "Minutes before scanning a project again for new files.",
+      path = "project_files_cache_expiration",
+      type = settings.type.NUMBER,
+      default = 60,
+      min = 1
+    },
+    {
       label = "Follow Symlinks",
       description = "Follow directory links when indexing and searching project files. "
         .. "This can include files outside the project.",

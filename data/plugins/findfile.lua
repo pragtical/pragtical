@@ -12,14 +12,8 @@ local DocView = require "core.docview"
 ---@class config.plugins.findfile
 ---Show the latest visited files.
 ---@field show_recent boolean
----Enable a cache of indexed project files for faster core:find-file invocation.
----@field enable_cache boolean
----Amount of minutes before having to re-index project files.
----@field cache_expiration number
 config.plugins.findfile = common.merge({
   show_recent = true,
-  enable_cache = false,
-  cache_expiration = 60,
   -- The config specification used by gui generators
   config_spec = {
     name = "Find File",
@@ -29,85 +23,33 @@ config.plugins.findfile = common.merge({
       path = "show_recent",
       type = "toggle",
       default = true
-    },
-    {
-      label = "Cache",
-      description = "Enable a cache of indexed project files for faster core:find-file invocation.",
-      path = "enable_cache",
-      type = "toggle",
-      default = false
-    },
-    {
-      label = "Cache Expiration",
-      description = "Amount of minutes before having to re-index project files.",
-      path = "cache_expiration",
-      type = "number",
-      default = 60,
-      min = 1
     }
   }
 }, config.plugins.findfile)
 
 local project_files = {}
-local refresh_files = false
 local matching_files = 0
 local line_number = nil
 local project_total_files = 0
 local multiple_projects = false
 local loading_text = ""
 local coroutine_running = false
-local cache_expiration_time = 0
-local last_indexed_projects = ""
 local active_find_file_label = "Open File From Project"
 local saved_state, saved_projects, saved_label
 
-local function basedir_files()
-  local files_return = {}
-  local directories = 0
-
-  for _, project in ipairs(core.projects) do
-    local project_directory = project.path
-    local project_name = common.basename(project_directory)
-    local files = system.list_dir(project_directory)
-
-    if files then
-      for _, file in ipairs(files) do
-        local info = system.get_file_info(
-          project_directory .. PATHSEP .. file
-        )
-
-        if
-          info and info.size <= config.file_size_limit * 1e6
-          and
-          not common.match_ignore_rule(file, info, core.get_ignore_file_rules())
-        then
-          if info.type == "file" then
-            if multiple_projects then
-              file = project_name .. PATHSEP .. file
-            end
-            table.insert(files_return, file)
-          elseif info.type == "dir" and (not info.symlink or config.follow_symlinks) then
-            directories = directories + 1
-          end
-        end
-      end
-    end
+local function collect_file_lists()
+  -- A cycle already in progress may have marked the results before closing.
+  -- Finish it and run a fresh cycle in small steps, even if the editor is idle.
+  for _ = 1, 2 do
+    while not collectgarbage("step", 256) do coroutine.yield() end
   end
-
-  if project_total_files == 0 then
-    project_total_files = #files_return
-  end
-
-  return files_return, directories
 end
 
 local function release_files()
   -- A prompt reopened during indexing can still use the running scan.
-  if not coroutine_running and not config.plugins.findfile.enable_cache then
-    project_files = {}
-    cache_expiration_time = 0
-  end
-  core.collect_garbage = true
+  if coroutine_running then return end
+  project_files = {}
+  core.add_thread(collect_file_lists, collect_file_lists)
 end
 
 local function update_suggestions()
@@ -117,7 +59,12 @@ local function update_suggestions()
     core.command_view.label == active_find_file_label .. ": "
   then
     -- Indexing can reorder results without changing the user's query.
-    core.command_view:restore_state(core.command_view:save_state())
+    local snapshot = core.command_view:save_state()
+    local saved = core.command_view.state and core.command_view.state.restore_state
+    if saved and not snapshot.suggestion_id and snapshot.query == saved.query then
+      snapshot = saved
+    end
+    core.command_view:restore_state(snapshot)
   elseif not coroutine_running then
     release_files()
   end
@@ -145,202 +92,47 @@ local function update_loading_text(init)
   core.redraw = true
 end
 
-local function index_files_thread(pathsep, ignore_files, file_size_limit, follow_symlinks)
-  ---@type thread.Channel
-  local input = thread.get_channel("findfile_write")
-  ---@type thread.Channel
-  local output = thread.get_channel("findfile_read")
-
-  local ok, err = pcall(function()
-    local commons = require "core.common"
-    local root = input:wait()
-    output:push("indexing")
-
-    local count = 0
-
-    while root do
-      input:pop()
-
-      local directories = {""}
-      local followed = follow_symlinks and {}
-      local directory_index = 1
-      local files_found = {}
-
-      while directory_index <= #directories do
-        -- Check shutdown in batches without locking a channel per directory.
-        if count % 64 == 0 then input:first() end
-        local directory = directories[directory_index]
-        local dir_path = ""
-
-        if directory ~= "" then
-          dir_path = root .. pathsep .. directory
-          directory = directory .. pathsep
-        else
-          dir_path = root
-        end
-
-        local files = system.list_dir(dir_path)
-
-        if files then
-          for i, file in ipairs(files) do
-            if i % 1024 == 0 then input:first() end
-            local path = dir_path .. pathsep .. file
-            local info = system.get_file_info(path)
-
-            if
-              info and info.size <= file_size_limit
-              and
-              not commons.match_ignore_rule(directory..file, info, ignore_files)
-            then
-              if info.type == "dir"
-                and (not info.symlink or commons.follow_symlink(path, followed))
-              then
-                table.insert(directories, directory .. file)
-              elseif info.type == "file" then
-                table.insert(files_found, directory .. file)
-              end
-            end
-          end
-        end
-        -- Release the path without shifting the remaining queue or adding holes.
-        directories[directory_index] = false
-        directory_index = directory_index + 1
-
-        count = count + 1
-        if count % 500 == 0 then
-          output:push(files_found)
-          files_found = {}
-        end
-      end
-
-      if #files_found > 0 then
-        output:push(files_found)
-      end
-
-      root = input:first()
-      if root then
-        output:push("next_project")
+local function index_files(fresh)
+  project_files = {}
+  project_total_files = 0
+  coroutine_running = true
+  update_loading_text(true)
+  core.add_thread(function()
+    local last_time = system.get_time()
+    local function progress()
+      local now = system.get_time()
+      if now - last_time >= 0.2 then
+        last_time = now
+        update_loading_text()
       end
     end
+
+    local ok, err = pcall(function()
+      local projects = { table.unpack(core.projects) }
+      for _, project in ipairs(projects) do
+        local prefix = multiple_projects and project.name .. PATHSEP
+        for batch in project:files {
+          fresh = fresh, path_batches = true, on_progress = progress
+        } do
+          for _, file in ipairs(batch) do
+            project_files[#project_files + 1] = prefix and prefix .. file or file
+          end
+          local first = project_total_files == 0
+          project_total_files = #project_files
+          if first then update_suggestions() end
+        end
+      end
+    end)
+    if not ok then
+      project_files = {}
+      project_total_files = 0
+      core.error("Could not index project files: %s", err)
+    end
+    coroutine_running = false
+    update_loading_text(false)
+    update_suggestions()
+    core.redraw = true
   end)
-
-  -- Keep this outside pcall so closed channels propagate shutdown cancellation.
-  output:push(ok and "finished" or { error = tostring(err) })
-end
-
-local function index_files_coroutine()
-  while true do
-    -- Indexing with thread module/plugin
-    if refresh_files then
-      ---@type thread.Channel
-      local input = thread.get_channel("findfile_read")
-      ---@type thread.Channel
-      local output = thread.get_channel("findfile_write")
-
-      -- The projects to index by the thread
-      local project_names = {} -- in case the user changes projects while indexing
-      for _, project in ipairs(core.projects) do
-        output:push(project.path)
-        table.insert(project_names, common.basename(project.path))
-      end
-
-      local count = 0
-
-      local indexing_error
-      if #project_names > 0 then
-        local indexing_thread, err = thread.create(
-          "findfile", index_files_thread,
-          PATHSEP, core.get_ignore_file_rules(), config.file_size_limit * 1e6,
-          config.follow_symlinks
-        )
-        if not indexing_thread then
-          indexing_error = err or "could not create indexing worker"
-          refresh_files = false
-        end
-      else
-        refresh_files = false
-      end
-
-      local last_time = system.get_time()
-
-      -- Handle the indexed project files
-      for _, project_name in ipairs(project_names) do
-        while refresh_files do
-          local value = input:first()
-          count = count + 1
-
-          if value then
-            local next_project = false
-            local value_type = type(value)
-            if value_type == "string" then
-              if value == "indexing" then
-                update_loading_text(true)
-              elseif value == "next_project" then
-                next_project = true
-              elseif value == "finished" then
-                if config.plugins.findfile.enable_cache then
-                  cache_expiration_time = os.time()
-                    + config.plugins.findfile.cache_expiration * 60
-                end
-                refresh_files = false
-                update_loading_text(false)
-              end
-            elseif value_type == "table" and value.error then
-              indexing_error = value.error
-              refresh_files = false
-            elseif value_type == "table" then
-              for _, file in ipairs(value) do
-                if multiple_projects then
-                  file = project_name .. PATHSEP .. file
-                end
-                table.insert(project_files, file)
-              end
-            end
-            input:pop()
-            if next_project then break end
-          end
-
-          if refresh_files then
-            local total_project_files = #project_files
-            if total_project_files ~= project_total_files then
-              project_total_files = total_project_files
-              if project_total_files <= 100000 and count % 10000 == 0 then
-                update_suggestions()
-              end
-            end
-          end
-
-          local current_time = system.get_time()
-          if current_time - last_time >= 0.2 then
-            last_time = current_time
-            update_loading_text()
-          end
-
-          if refresh_files and (not value or count % 100 == 0) then
-            coroutine.yield()
-          end
-        end
-      end
-
-      if indexing_error then
-        input:clear()
-        output:clear()
-        project_files = {}
-        cache_expiration_time = 0
-        last_indexed_projects = ""
-        core.error("Could not index project files: %s", indexing_error)
-      end
-      project_total_files = #project_files
-      coroutine_running = false
-      update_loading_text(false)
-      update_suggestions()
-      core.redraw = true
-
-      return
-    else
-      coroutine.yield(2)
-    end
-  end
 end
 
 local function is_file(file_path)
@@ -379,22 +171,17 @@ local function get_visited_files()
   local files = {}
   for _, file in ipairs(core.visited_files) do
     if is_file(file) then
-      local project, is_open, belongs = core.current_project(file)
+      local project = core.find_project(file)
+      local entry_name
       if project then
-        local entry_name = ""
-        if is_open and belongs then
-          if multiple_projects then
-            entry_name = common.basename(project.path)
-              .. PATHSEP
-              .. common.relative_path(project.path, file)
-          else
-            entry_name = common.relative_path(project.path, file)
-          end
-        else
-          entry_name = common.home_encode(file)
+        entry_name = common.relative_path(project.path, file)
+        if multiple_projects then
+          entry_name = project.name .. PATHSEP .. entry_name
         end
-        table.insert(files, {text = entry_name, info = "recent file"})
+      else
+        entry_name = common.home_encode(file)
       end
+      table.insert(files, {text = entry_name, info = "recent file"})
     end
   end
   return files
@@ -495,43 +282,24 @@ command.add(nil, {
   ["core:find-file"] = function(label, selection_callback)
     if core.command_view:is_open() then return end
     if not coroutine_running then
-      if #core.projects > 1 then
-        multiple_projects = true
-      else
-        multiple_projects = false
-      end
+      multiple_projects = #core.projects > 1
     end
 
-    -- A different link policy invalidates both the file cache and prompt state.
+    -- Keep prompt state separate for different project sets and link policies.
     local current_projects = config.follow_symlinks and "links\0" or ""
     for _, project in ipairs(core.projects) do
       current_projects = current_projects .. project.path .. "\0"
     end
 
-    local base_files, dirs = basedir_files()
-    if #base_files == 0 and dirs == 0 then
-      return
-    end
-
-    refresh_files = true
-    if
-      not coroutine_running
-      and
-      (
-        not config.plugins.findfile.enable_cache
-        or
-        cache_expiration_time < os.time()
-        or
-        last_indexed_projects ~= current_projects
-      )
-    then
-      project_files = {}
-      coroutine_running = true
-      core.add_thread(index_files_coroutine)
-      last_indexed_projects = current_projects
-    end
+    if not coroutine_running then index_files() end
 
     local filter_cache = {}
+    local function close_prompt()
+      -- LuaJIT traces can keep the suggestion callback alive after closing.
+      filter_cache = nil
+      release_files()
+    end
+
     active_find_file_label = label or "Open File From Project"
     if saved_projects ~= current_projects or saved_label ~= active_find_file_label then
       saved_state = nil
@@ -543,9 +311,9 @@ command.add(nil, {
         saved_state = not submitted and snapshot or nil
       end or nil,
       get_suggestion_id = function(item) return item.text end,
-      cancel = release_files,
+      cancel = close_prompt,
       submit = function(text, suggestion)
-        release_files()
+        close_prompt()
         if not suggestion then
           if text == "" then return end
           return submit_project_file(text, selection_callback)
@@ -556,8 +324,7 @@ command.add(nil, {
         -- Remove line number from path and store for later use (e.g., "filename.lua:42" becomes "filename.lua")
         text, line_number = parse_line_number(text)
 
-        local files = coroutine_running and #project_files == 0 and base_files or project_files
-        local results = filter_files(files, text, filter_cache)
+        local results = filter_files(project_files, text, filter_cache)
         if config.plugins.findfile.show_recent and text == "" then
           local recents = get_visited_files()
           if #recents > 0 then
@@ -575,14 +342,21 @@ command.add(nil, {
 
 command.add(
   function()
-    return not coroutine_running
-      and config.plugins.findfile.enable_cache
-      and #project_files > 0
+    if not coroutine_running and config.project_files_cache then
+      for _, project in ipairs(core.projects) do
+        if project.file_cache then return true end
+      end
+    end
+    return false
   end, {
   ["core:find-file-clear-cache"] = function()
-    cache_expiration_time = 0
-    last_indexed_projects = ""
-    project_files = {}
+    if core.command_view:is_open() and core.command_view.label == active_find_file_label .. ": " then
+      index_files(true)
+    else
+      for _, project in ipairs(core.projects) do project:clear_file_cache() end
+      project_files = {}
+    end
+    core.collect_garbage = true
   end
 })
 
@@ -619,7 +393,7 @@ core.status_view:add_item({
     return core.active_view == core.command_view
       and core.command_view.label == active_find_file_label .. ": "
       and not coroutine_running
-      and config.plugins.findfile.enable_cache
+      and config.project_files_cache
       and #project_files > 0
   end,
   name = "command:find-file-clear-cache",
@@ -633,6 +407,5 @@ core.status_view:add_item({
   separator = StatusView.separator2,
   command = function()
     command.perform "core:find-file-clear-cache"
-    command.perform "core:find-file"
   end
 })

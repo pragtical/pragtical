@@ -20,15 +20,17 @@ local function setup(native)
   local config = {
     file_size_limit = 10,
     follow_symlinks = false,
-    plugins = { findfile = { show_recent = false, enable_cache = true } }
+    project_files_cache = true,
+    project_files_cache_expiration = 60,
+    plugins = { findfile = { show_recent = false } }
   }
   local core = {
     projects = {{ path = root }},
     visited_files = {},
     get_ignore_file_rules = function() return state.ignore_rules end,
     error = function(...) state.errors[#state.errors + 1] = string.format(...) end,
-    add_thread = function(fn)
-      state.coroutines[#state.coroutines + 1] = coroutine.create(fn)
+    add_thread = function(fn, key)
+      state.coroutines[key or #state.coroutines + 1] = coroutine.create(fn)
     end,
     menu_view = { register = function() end },
     status_view = { add_item = function(_, item) state.items[item.name] = item end }
@@ -64,21 +66,30 @@ local function setup(native)
         self.reads = self.reads + 1
         return self[1]
       end
-      function queue:push(value) check_open() self[#self + 1] = value end
+      function queue:push(value)
+        check_open()
+        self[#self + 1] = value
+        return true
+      end
       function queue:pop() check_open() table.remove(self, 1) end
       function queue:clear() while #self > 0 do self:pop() end end
-      function queue:wait() return assert(self:first(), "empty job queue") end
+      function queue:wait()
+        while not self:first() do coroutine.yield() end
+        return self:first()
+      end
       state.channels[name] = queue
       return queue
     end,
     create = function(name, fn, ...)
+      state.output = state.channels[name]
+      state.worker_root = select(2, ...)
       if state.fail_create then return nil, "injected creation failure" end
       local worker
       if native then
         worker = assert(thread.create(name, fn, ...))
       else
         local args = {...}
-        worker = function() return fn(table.unpack(args)) end
+        worker = coroutine.create(function() return fn(table.unpack(args)) end)
       end
       state.workers[#state.workers + 1] = worker
       return worker
@@ -118,11 +129,20 @@ local function setup(native)
       end
     }, { __index = system })
   }, { __index = _G })
-  local chunk = assert(loadfile(DATADIR .. "/plugins/findfile.lua", "t", env))
-  if setfenv then setfenv(chunk, env) end
-  chunk()
+  local function load_module(path)
+    local chunk = assert(loadfile(DATADIR .. path, "t", env))
+    if setfenv then setfenv(chunk, env) end
+    return chunk()
+  end
+  modules["core.project"] = load_module("/core/project.lua")
+  load_module("/plugins/findfile.lua")
   state.core, state.config, state.core_config = core, config.plugins.findfile, config
-  function state:start() self.commands["core:find-file"]() end
+  function state:start()
+    for i, project in ipairs(core.projects) do
+      if not project.files then core.projects[i] = modules["core.project"](project.path) end
+    end
+    self.commands["core:find-file"]()
+  end
   function state:step()
     local co = self.coroutines[#self.coroutines]
     local ok, err = coroutine.resume(co)
@@ -131,13 +151,15 @@ local function setup(native)
   end
   function state:run_worker()
     self.in_worker = true
-    local ok, err = pcall(self.workers[#self.workers])
+    local ok, err = coroutine.resume(self.workers[#self.workers])
     self.in_worker = false
     return ok, err
   end
   function state:finish()
     for _ = 1, 100 do
       if self:step() == "dead" then return end
+      local worker = self.workers[#self.workers]
+      if worker and coroutine.status(worker) == "suspended" then assert(self:run_worker()) end
     end
     error("indexing did not finish")
   end
@@ -194,7 +216,6 @@ test.describe("findfile", function()
     test.equal(#state.errors, 1)
     test.contains(state.errors[1], "injected creation failure")
     test.equal(#state.suggestions, 0)
-    test.equal(#state.channels.findfile_write, 0)
     test.contains(state.items["command:find-file-matches"].get_item()[3], "Matches: 0/0")
 
     state.fail_create = false
@@ -205,7 +226,8 @@ test.describe("findfile", function()
     test.same(state.suggestions, {"one.txt", "src" .. PATHSEP .. "two.txt"})
     test.equal(#state.workers, 1)
     state:start()
-    test.equal(#state.coroutines, 2, "successful retry should populate the cache")
+    state:finish()
+    test.equal(#state.workers, 1, "successful retry should populate the cache")
   end)
 
   test.test("worker errors discard partial results and pending roots before retry", function()
@@ -225,8 +247,7 @@ test.describe("findfile", function()
     test.equal(#state.errors, 1)
     test.contains(state.errors[1], "injected scan failure")
     test.equal(#state.suggestions, 0)
-    test.equal(#state.channels.findfile_write, 0)
-    test.equal(#state.channels.findfile_read, 0)
+    test.equal(#state.output, 0)
 
     state.on_stat = nil
     state:start()
@@ -240,14 +261,14 @@ test.describe("findfile", function()
       "gamma" .. PATHSEP .. "four.txt"
     })
     test.equal(#state.errors, 1)
-    test.equal(#state.workers, 2)
+    test.equal(#state.workers, 4, "only retry the failed and unscanned projects")
   end)
 
   test.test("empty result queues yield immediately and reopening reuses the scan", function()
     local state = setup()
     state:start()
     test.equal(state:step(), "suspended")
-    local input = state.channels.findfile_read
+    local input = state.output
     test.equal(input.reads, 1)
     test.equal(state:step(), "suspended")
     test.equal(input.reads, 2)
@@ -287,6 +308,62 @@ test.describe("findfile", function()
       if follow then expected[2] = "linked" .. PATHSEP .. "outside.txt" end
       test.same(state.suggestions, expected)
     end
+  end)
+
+  test.test("closing an uncached prompt releases results even if its callback survives", function()
+    local state = setup()
+    state.core_config.project_files_cache = false
+    state:start()
+    state:step()
+    test.ok(state:run_worker())
+    state:finish()
+    local results = setmetatable({state.options.suggest("")}, { __mode = "v" })
+    test.equal(#results[1], 2)
+    state.options.cancel()
+    collectgarbage("forcecollect")
+    test.is_nil(results[1])
+    test.is_nil(state.core.projects[1].file_cache)
+  end)
+
+  test.test("reuses project file lists and scans only missing roots", function()
+    local state = setup()
+    state:start()
+    state:step()
+    test.ok(state:run_worker())
+    state:finish()
+    local alpha = state.core.projects[1]
+    test.same(alpha.file_cache.files, state.suggestions)
+    state.options.cancel()
+
+    local beta = "findfile-tests" .. PATHSEP .. "beta"
+    state.directories[beta] = { "three.txt" }
+    state.core.projects[2] = { path = beta }
+    state:start()
+    state:step()
+    test.same(state.worker_root, beta)
+    test.ok(state:run_worker())
+    state:finish()
+    test.same(state.suggestions, {
+      "alpha" .. PATHSEP .. "one.txt",
+      "alpha" .. PATHSEP .. "src" .. PATHSEP .. "two.txt",
+      "beta" .. PATHSEP .. "three.txt"
+    })
+    state.options.cancel()
+    state:start()
+    state:finish()
+    test.equal(#state.workers, 2)
+    test.same(suggestion_texts(state.options.suggest("")), state.suggestions)
+    state.prompt_open = true
+    state.directories[beta][2] = "four.txt"
+    state.commands["core:find-file-clear-cache"]()
+    state:finish()
+    test.equal(#state.workers, 4)
+    test.equal(state.suggestions[4], "beta" .. PATHSEP .. "four.txt")
+    test.equal(#state.core.projects[2].file_cache.files, 2)
+
+    state.prompt_open = false
+    state.commands["core:find-file-clear-cache"]()
+    for _, project in ipairs(state.core.projects) do test.is_nil(project.file_cache) end
   end)
 
   test.test("directory traversal checks shutdown every 64 directories", function()
@@ -404,6 +481,7 @@ test.describe("findfile", function()
     state.commands["core:find-file"]("Pick File", function(path, number)
       filename, line = path, number
     end)
+    state:finish()
     matches = state.options.suggest("alpha.lua:42")
     state.options.submit("alpha.lua:42", matches[1])
     test.equal(filename, root .. PATHSEP .. "alpha.lua")
@@ -415,7 +493,7 @@ test.describe("findfile", function()
     local root = state.core.projects[1].path
     state.config.show_recent = true
     state.core.visited_files = {root .. PATHSEP .. "one.txt", root .. PATHSEP .. "recent.txt"}
-    state.core.current_project = function() return state.core.projects[1], true, true end
+    state.core.find_project = function() return state.core.projects[1] end
     state:start()
     state:step()
     test.ok(state:run_worker())
@@ -436,13 +514,13 @@ test.describe("findfile", function()
     test.contains(state.items["command:find-file-matches"].get_item()[3], "Matches: 1/2")
   end)
 
-  test.test("filter caches follow new batches and the initial file list replacement", function()
+  test.test("filter caches follow new batches without a main-thread directory scan", function()
     local state = setup()
     state:start()
     state:step()
-    test.same(suggestion_texts(state.options.suggest("one")), {"one.txt"})
+    test.equal(state.ui_stats, 0)
     test.equal(#state.options.suggest("other"), 0)
-    local output = state.channels.findfile_read
+    local output = state.output
     output:push({"other.txt"})
     test.equal(state:step(), "suspended")
     test.same(suggestion_texts(state.options.suggest("other")), {"other.txt"})
@@ -476,7 +554,7 @@ test.describe("findfile", function()
     local state = setup(true)
     context.state = state
     state.core.projects = {{path = alpha}, {path = beta}}
-    state.config.enable_cache = false
+    state.core_config.project_files_cache = false
     for _ = 1, 5 do
       state:start()
       local deadline = system.get_time() + 5
