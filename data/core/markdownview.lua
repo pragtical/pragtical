@@ -146,6 +146,7 @@ end
 ---@field virtualized boolean?
 ---@field virtual_overscan_px number?
 ---@field estimated_block_height number?
+---@field initial_scroll "top"|"bottom"|nil Position once after the first layout.
 
 ---@class core.markdownview : core.view
 ---@overload fun(source?: string|table, title?: string):core.markdownview
@@ -1377,13 +1378,15 @@ extract_single_image = function(segments)
   end
 end
 
-local function parse_blocks_from_lines(lines, state, allow_frontmatter)
+local function parse_blocks_from_lines(lines, state, allow_frontmatter, source_offset)
   local blocks = {}
   local i = 1
+  local source_line = 1
 
   if allow_frontmatter then
     local frontmatter, next_index = parse_frontmatter(lines)
     if frontmatter then
+      frontmatter.source_offset = source_offset
       blocks[#blocks + 1] = frontmatter
       i = next_index
     end
@@ -1400,7 +1403,12 @@ local function parse_blocks_from_lines(lines, state, allow_frontmatter)
     maybe_yield_parser(state)
 
     local line = lines[i]
-
+    if source_offset then
+      while source_line < i do
+        source_offset = source_offset + #lines[source_line] + 1
+        source_line = source_line + 1
+      end
+    end
     if is_blank(line) then
       i = i + 1
       goto continue
@@ -1412,6 +1420,7 @@ local function parse_blocks_from_lines(lines, state, allow_frontmatter)
           i = i + 1
           break
         end
+        if i == #lines then state.open_block = true end
         i = i + 1
       end
       goto continue
@@ -1466,8 +1475,10 @@ local function parse_blocks_from_lines(lines, state, allow_frontmatter)
         code_lines[#code_lines + 1] = lines[i]
         i = i + 1
       end
+      if i > #lines then state.open_block = true end
       blocks[#blocks + 1] = {
         type = "code",
+        source_offset = source_offset,
         info = info,
         lines = code_lines
       }
@@ -1490,6 +1501,7 @@ local function parse_blocks_from_lines(lines, state, allow_frontmatter)
       end
       blocks[#blocks + 1] = {
         type = "code",
+        source_offset = source_offset,
         lines = code_lines
       }
       goto continue
@@ -1497,6 +1509,7 @@ local function parse_blocks_from_lines(lines, state, allow_frontmatter)
 
     local table_block, next_index = parse_table_block(lines, i)
     if table_block then
+      table_block.source_offset = source_offset
       blocks[#blocks + 1] = table_block
       i = next_index
       goto continue
@@ -1506,6 +1519,7 @@ local function parse_blocks_from_lines(lines, state, allow_frontmatter)
     if level then
       blocks[#blocks + 1] = {
         type = "heading",
+        source_offset = source_offset,
         level = level,
         text = heading,
         lines = { heading }
@@ -1515,7 +1529,7 @@ local function parse_blocks_from_lines(lines, state, allow_frontmatter)
     end
 
     if is_rule(line) then
-      blocks[#blocks + 1] = { type = "rule" }
+      blocks[#blocks + 1] = { type = "rule", source_offset = source_offset }
       i = i + 1
       goto continue
     end
@@ -1529,6 +1543,7 @@ local function parse_blocks_from_lines(lines, state, allow_frontmatter)
       local nested_blocks = parse_nested_lines(quote_lines)
       blocks[#blocks + 1] = {
         type = "quote",
+        source_offset = source_offset,
         blocks = nested_blocks,
         text = get_first_text(nested_blocks)
       }
@@ -1593,6 +1608,7 @@ local function parse_blocks_from_lines(lines, state, allow_frontmatter)
       normalize_list_nesting(items)
       blocks[#blocks + 1] = {
         type = list_type,
+        source_offset = source_offset,
         items = items
       }
       goto continue
@@ -1643,6 +1659,7 @@ local function parse_blocks_from_lines(lines, state, allow_frontmatter)
       end
       blocks[#blocks + 1] = {
         type = "definition_list",
+        source_offset = source_offset,
         items = items
       }
       goto continue
@@ -1670,6 +1687,7 @@ local function parse_blocks_from_lines(lines, state, allow_frontmatter)
     if setext_level then
       blocks[#blocks + 1] = {
         type = "heading",
+        source_offset = source_offset,
         level = setext_level,
         text = text,
         lines = { text }
@@ -1677,6 +1695,7 @@ local function parse_blocks_from_lines(lines, state, allow_frontmatter)
     else
       blocks[#blocks + 1] = {
         type = "paragraph",
+        source_offset = source_offset,
         text = text,
         lines = paragraph
       }
@@ -1784,7 +1803,7 @@ local function parse_document(text, opts)
     yieldable = opts.yieldable and can_yield_parser(),
     next_yield_time = system.get_time() + PARSE_YIELD_INTERVAL
   }
-  local blocks = parse_blocks_from_lines(split_lines(text), state, true)
+  local blocks = parse_blocks_from_lines(split_lines(text), state, true, 0)
   local footnotes = {
     definitions = state.footnote_definitions,
     numbers = {},
@@ -1796,7 +1815,7 @@ local function parse_document(text, opts)
     prepare_blocks({ footnotes_block }, state.references, footnotes, state)
     blocks[#blocks + 1] = footnotes_block
   end
-  return blocks, state.references, footnotes
+  return blocks, state.references, footnotes, state.open_block
 end
 
 ---Parses markdown text into the intermediate block structure used by the view.
@@ -2611,12 +2630,13 @@ local function add_table_block(self, commands, y, block, body_fontset, accent_co
   return y + table_height + BLOCK_SPACING, total_width
 end
 
-render_blocks = function(self, commands, y, blocks, width, x_offset, fonts, accent_color, anchors, yield_state)
+render_blocks = function(self, commands, y, blocks, width, x_offset, fonts, accent_color, anchors, yield_state, offsets)
   local content_width = 0
   x_offset = x_offset or 0
 
-  for _, block in ipairs(blocks) do
+  for index, block in ipairs(blocks) do
     maybe_yield_parser(yield_state)
+    if offsets then offsets[index] = y end
 
     local available_width = math.max(width - x_offset, 1)
     if block.type == "heading" then
@@ -3282,6 +3302,7 @@ function MarkdownView:new(source, title)
     self.virtualized = source.virtualized == true
     self.virtual_overscan_px = source.virtual_overscan_px
     self.estimated_block_height = source.estimated_block_height
+    self._initial_bottom = source.initial_scroll == "bottom"
     if self.linked_doc then
       self:refresh_from_doc()
     elseif source.path then
@@ -3698,10 +3719,26 @@ local function ensure_virtual_layout(self, width)
   end
 
   local overscan = virtual_overscan(self)
+  local metrics = ensure_virtual_metrics(self, width, blocks)
+  if self._initial_bottom and self.size.x > 0 and self.size.y > 0
+    and self.scroll.y == 0 and self.scroll.to.y == 0
+  then
+    -- Measure backwards: forward layout starting at an estimated bottom can
+    -- miss the last block entirely if the estimates were too short.
+    local remaining = self.size.y + overscan + BLOCK_SPACING
+    local fonts = self:get_font_cache()
+    for i = #blocks, 1, -1 do
+      local entry = virtual_block_entry(self, i, blocks[i], width, fonts)
+      update_virtual_metric_step(metrics, i, entry.step)
+      remaining = remaining - entry.step
+      if remaining <= 0 then break end
+    end
+    self.scroll.y = math.max(0, metrics.total_step - BLOCK_SPACING + 2 * style.padding.y - self.size.y)
+    self.scroll.to.y = self.scroll.y
+  end
   local scroll_y = math.max(self.scroll.y or 0, self.scroll.to.y or 0)
   local visible_start = math.max(0, scroll_y - style.padding.y - overscan)
   local visible_stop = scroll_y + self.size.y + overscan
-  local metrics = ensure_virtual_metrics(self, width, blocks)
   local layout_cache = self.virtual_layout_cache
   if layout_cache
     and layout_cache.frame_start == core.frame_start
@@ -3734,8 +3771,12 @@ local function ensure_virtual_layout(self, width)
     local block = blocks[index]
     local entry = virtual_block_entry(self, index, block, width, fonts)
     local step_delta = update_virtual_metric_step(metrics, index, entry.step)
-    if block_start < scroll_y and step_delta ~= 0 then
+    local previous_end = block_start + entry.step - step_delta
+    if step_delta ~= 0 and not preserve_scroll
+      and previous_end <= scroll_y + scroll_adjust - style.padding.y
+    then
       scroll_adjust = scroll_adjust + step_delta
+      visible_stop = visible_stop + step_delta
     end
     rendered_start = rendered_start or index
     rendered_stop = index
@@ -3852,6 +3893,7 @@ end
 ---Replaces the preview text and reparses the markdown document.
 ---@param text string?
 function MarkdownView:set_text(text)
+  self._prepend_anchor = nil
   text = set_source_text(self, text)
   preserve_visible_layout(self)
   self.partial_text = nil
@@ -3974,6 +4016,7 @@ local function append_layout_blocks(self, blocks)
 
   local fonts = self:get_font_cache()
   local y = layout.height > 0 and (layout.height + BLOCK_SPACING) or 0
+  local offsets = {}
   local next_y, content_width = render_blocks(
     self,
     layout.commands,
@@ -3983,8 +4026,11 @@ local function append_layout_blocks(self, blocks)
     0,
     fonts,
     COLOR_ACCENT,
-    layout.anchors
+    layout.anchors,
+    nil,
+    offsets
   )
+  append_blocks(layout.offsets, offsets)
   layout.height = next_y > 0 and (next_y - BLOCK_SPACING) or 0
   layout.content_width = math.max(layout.content_width, content_width)
   return true
@@ -4012,7 +4058,9 @@ function MarkdownView:append_text(text)
 
   if self.parsing then
     preserve_scroll_for_layout(self)
+    local pending = self._prepend_anchor
     self:set_text(self:get_text() .. text)
+    self._prepend_anchor = pending
     return false
   end
 
@@ -4034,7 +4082,7 @@ function MarkdownView:append_text(text)
     references = self.references,
     footnote_definitions = self.footnotes.definitions
   }
-  local blocks = parse_blocks_from_lines(split_lines(text), state, existing_length == 0)
+  local blocks = parse_blocks_from_lines(split_lines(text), state, existing_length == 0, existing_length)
   prepare_blocks(blocks, self.references, self.footnotes, state)
   append_blocks(self.blocks, blocks)
 
@@ -4046,7 +4094,10 @@ function MarkdownView:append_text(text)
 
   if had_footnotes_block or footnotes_block or not append_layout_blocks(self, blocks) then
     preserve_scroll_for_layout(self)
+    -- Unchanged blocks retain their measured heights across incremental appends.
+    local cache = self.virtualized and self.virtual_block_cache
     self:invalidate_layout()
+    if cache then self.virtual_block_cache = cache end
     if self.stale_layout then
       self.append_stale_frame = core.frame_start
     end
@@ -4057,6 +4108,148 @@ function MarkdownView:append_text(text)
 end
 
 MarkdownView.append_markdown = MarkdownView.append_text
+
+---Capture the block at the top of the viewport and its pixel offset.
+---The result is opaque and belongs to this preview.
+---@return table?
+function MarkdownView:get_scroll_anchor()
+  if self.parsing or #self.blocks == 0 then return end
+  local layout = self:ensure_layout()
+  if self.layouting or layout ~= self.layout then return end
+  local top = math.max(0, self.scroll.y - style.padding.y)
+  local index, y
+  if layout.virtualized then
+    local metrics = self.virtual_metrics
+    index = math.min(#self.blocks, find_virtual_first_visible(metrics, top))
+    y = ensure_virtual_offset(metrics, index)
+  else
+    index = 1
+    while layout.offsets[index + 1] and layout.offsets[index + 1] <= top do
+      index = index + 1
+    end
+    y = layout.offsets[index]
+  end
+  return {
+    block = self.blocks[index],
+    offset = self.scroll.y - y,
+    target = self.scroll.to.y - y
+  }
+end
+
+---Restore a captured viewport, retaining any pending scroll animation.
+---@param anchor table?
+---@return boolean restored
+function MarkdownView:restore_scroll_anchor(anchor)
+  if not anchor or self.parsing or #self.blocks == 0 then return false end
+  local index
+  for i, block in ipairs(self.blocks) do
+    if block == anchor.block then index = i; break end
+    if anchor.source and block.source_offset and block.source_offset <= anchor.source then
+      index = i
+    end
+  end
+  if not index then return false end
+  local y
+  if self.virtualized then
+    local width = math.max(self.size.x - style.padding.x * 2, 1)
+    y = ensure_virtual_offset(ensure_virtual_metrics(self, width, self.blocks), index)
+  else
+    local layout = self:ensure_layout()
+    if self.layouting or not layout.offsets then return false end
+    y = layout.offsets[index]
+  end
+  self.preserved_scroll = nil
+  self.scroll.y = math.max(0, y + anchor.offset)
+  self.scroll.to.y = math.max(0, y + anchor.target)
+  core.redraw = true
+  return true
+end
+
+---Test the distance from the visible viewport to the beginning, in pixels.
+---@param pixels number?
+---@return boolean
+function MarkdownView:is_near_top(pixels)
+  return self.scroll.y <= (pixels or 0)
+end
+
+---Test the distance from the visible viewport to the end, in pixels.
+---@param pixels number?
+---@return boolean
+function MarkdownView:is_near_bottom(pixels)
+  return self:get_scrollable_size() - self.size.y - self.scroll.y <= (pixels or 0)
+end
+
+---Prepend a page without moving the reader. A blank line is necessary but
+---not sufficient for independence: lists, fences and definitions can span it.
+---@param text string?
+---@return boolean incremental True if existing blocks were reused.
+function MarkdownView:prepend_text(text)
+  text = normalize_source_text(text)
+  if text == "" then return true end
+  local anchor = self._prepend_anchor or self:get_scroll_anchor()
+  if anchor then
+    anchor.source = (anchor.source or anchor.block.source_offset or self._text_length) + #text
+    anchor.to_y = self.scroll.to.y
+    if self:has_selection() and not anchor.selection then
+      local lines, selectable = collect_selectable_lines(self)
+      anchor.selection = selectable
+      -- Selection positions are relative to the current virtual window.
+      -- The translated commands keep their original fragment arrays.
+      for _, line in ipairs(lines) do
+        if self.selection_anchor >= line.start and self.selection_anchor <= line.stop then
+          anchor.fragments, anchor.line_start = line.command.fragments, line.start
+          break
+        end
+      end
+    end
+  end
+  local function replace()
+    local partial = self.partial_text
+    self:set_text(text .. self:get_text())
+    self:set_partial_text(partial)
+    self._prepend_anchor = anchor
+    if not self.parsing then self:ensure_layout() end
+    return false
+  end
+
+  local first = self.blocks[1]
+  local _, delimiter = get_frontmatter_delimiter(text:match("^[^\n]*"))
+  if self.parsing or not first or first.type == "frontmatter" or delimiter
+    or next(self.references) or next(self.footnotes.definitions)
+    or not text:match("\n[ \t]*\n$")
+  then
+    return replace()
+  end
+  local prefix, references, footnotes, open = parse_document(text)
+  local last = prefix[#prefix]
+  if open or next(references) or next(footnotes.definitions)
+    or (last and (last.items or (last.type == "code" and not last.info)))
+  then
+    return replace()
+  end
+
+  local cache, count = {}, #prefix
+  for i, block in ipairs(self.blocks) do
+    if block.source_offset then block.source_offset = block.source_offset + #text end
+    prefix[count + i] = block
+    cache[count + i] = self.virtual_block_cache[i]
+  end
+  table.insert(self._text_chunks, 1, text)
+  if self._text_length < TEXT_SUFFIX_LIMIT then
+    self._text_suffix = (text .. self._text_suffix):sub(-TEXT_SUFFIX_LIMIT)
+  end
+  self._text_length = self._text_length + #text
+  rawset(self, "text", nil)
+  self.blocks = prefix
+  self:invalidate_layout()
+  self.virtual_block_cache = cache
+  self._prepend_anchor = anchor
+  self:ensure_layout()
+  core.redraw = true
+  return true
+end
+
+MarkdownView.prepend_markdown = MarkdownView.prepend_text
 
 ---Refreshes preview contents from the bound document.
 function MarkdownView:refresh_from_doc()
@@ -4280,7 +4473,7 @@ end
 
 ---Builds the render command list for the current view width.
 ---@return table
-function MarkdownView:ensure_layout()
+local function build_layout(self)
   local width = math.max(self.size.x - style.padding.x * 2, 1)
   if self.parsing then
     return self.stale_layout or self.layout or empty_layout(width)
@@ -4329,7 +4522,8 @@ function MarkdownView:ensure_layout()
         yieldable = can_yield_parser(),
         next_yield_time = system.get_time() + PARSE_YIELD_INTERVAL
       }
-      local y, content_width = render_blocks(self, commands, 0, blocks, width, 0, fonts, COLOR_ACCENT, anchors, yield_state)
+      local offsets = {}
+      local y, content_width = render_blocks(self, commands, 0, blocks, width, 0, fonts, COLOR_ACCENT, anchors, yield_state, offsets)
       if self._layout_generation ~= generation
         or self.blocks ~= blocks
         or self.references ~= references
@@ -4338,6 +4532,7 @@ function MarkdownView:ensure_layout()
         return
       end
       self.layout = {
+        offsets = offsets,
         width = width,
         height = y > 0 and (y - BLOCK_SPACING) or 0,
         content_width = content_width,
@@ -4363,9 +4558,11 @@ function MarkdownView:ensure_layout()
   local accent_color = COLOR_ACCENT
   local commands = {}
   local anchors = {}
-  local y, content_width = render_blocks(self, commands, 0, self.blocks, width, 0, fonts, accent_color, anchors)
+  local offsets = {}
+  local y, content_width = render_blocks(self, commands, 0, self.blocks, width, 0, fonts, accent_color, anchors, nil, offsets)
 
   self.layout = {
+    offsets = offsets,
     width = width,
     height = y > 0 and (y - BLOCK_SPACING) or 0,
     content_width = content_width,
@@ -4383,6 +4580,55 @@ function MarkdownView:ensure_layout()
   self.layouting = false
   notify_ready(self)
   return self.layout
+end
+
+---Build the current layout, applying one-shot viewport changes only when ready.
+function MarkdownView:ensure_layout()
+  if self._prepend_anchor and not self.parsing and self.virtualized then
+    local anchor = self._prepend_anchor
+    if self.scroll.to.y == anchor.to_y then
+      self:restore_scroll_anchor(anchor)
+      anchor.to_y = self.scroll.to.y
+    end
+  end
+  local layout = build_layout(self)
+  if self.parsing or self.layouting or layout ~= self.layout then return layout end
+  local anchor = self._prepend_anchor
+  if anchor then
+    self._prepend_anchor = nil
+    if not self.virtualized and self.scroll.to.y == anchor.to_y then
+      self:restore_scroll_anchor(anchor)
+    end
+    if anchor.selection and self:has_selection() then
+      local lines, selectable = collect_selectable_lines(self)
+      local shift
+      if anchor.fragments then
+        for _, line in ipairs(lines) do
+          if line.command.fragments == anchor.fragments then
+            shift = line.start - anchor.line_start
+            break
+          end
+        end
+      end
+      if not shift and selectable:sub(-#anchor.selection) == anchor.selection then
+        shift = #selectable - #anchor.selection
+      end
+      if shift then
+        self.selection_anchor = self.selection_anchor + shift
+        self.selection_cursor = self.selection_cursor + shift
+      else
+        self:clear_selection()
+      end
+    end
+  end
+  if self._initial_bottom and self.size.y > 0 and self.size.x > 0 then
+    self._initial_bottom = nil
+    if self.scroll.y == 0 and self.scroll.to.y == 0 then
+      local bottom = math.max(0, self:get_scrollable_size() - self.size.y)
+      self.scroll.y, self.scroll.to.y = bottom, bottom
+    end
+  end
+  return layout
 end
 
 ---Builds the render command list for temporary partial text.

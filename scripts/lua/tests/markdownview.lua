@@ -362,6 +362,133 @@ tags = ["markdown", "tutorial", "web"]
     test.equal(view.blocks[1].text, "First paragraph")
   end)
 
+  test.test("prepends pages without losing cached blocks or a streaming tail", function()
+    local view = MarkdownView { text = "[Target](https://example.com)", virtualized = true }
+    view.size.x, view.size.y = 420, 100
+    view:ensure_layout()
+    local cache, block = view.virtual_block_cache[1], view.blocks[1]
+    view.selection_anchor, view.selection_cursor = 1, 7
+    view:set_partial_text("pending")
+    test.equal(view:prepend_text("# Older\r\n\r\n"), true)
+    test.equal(view.blocks[2], block)
+    test.equal(view.virtual_block_cache[2], cache)
+    test.equal(rawget(view, "text"), nil)
+    test.equal(view.partial_text, "pending")
+    test.equal(view:get_selected_text(), "Target")
+    local link = view:ensure_layout().commands[#view.layout.commands].links[1]
+    test.equal(view:get_link_at(style.padding.x + link.x + 1,
+      style.padding.y + link.y - view.scroll.y + 1), "https://example.com")
+    test.equal(view:commit_partial_text("\n\nFinal"), true)
+    test.equal(view:get_text(), "# Older\n\n[Target](https://example.com)\n\nFinal")
+  end)
+
+  test.test("keeps a block anchored through prepends and remeasurement", function()
+    for _, virtual in ipairs { false, true } do
+      local view = MarkdownView {
+        text = string.rep("Newer\n\n", 40), virtualized = virtual,
+        estimated_block_height = 18, virtual_overscan_px = 100
+      }
+      view.size.x, view.size.y = 300, 80
+      view.scroll.y, view.scroll.to.y = 15, 12
+      local before = view:get_scroll_anchor()
+      test.ok(view:is_near_top(20))
+      test.equal(view:is_near_bottom(20), false)
+      test.equal(view:prepend_markdown(string.rep("# Tall heading\n\n", 25)), true)
+      local after = view:get_scroll_anchor()
+      test.equal(after.block, before.block)
+      test.equal(after.offset, before.offset)
+      test.equal(after.target, before.target)
+      test.equal(view:is_near_top(20), false)
+      view.size.x = 220
+      view:invalidate_layout()
+      test.ok(view:restore_scroll_anchor(before))
+      test.equal(view:get_scroll_anchor().block, before.block)
+    end
+  end)
+
+  test.test("scrolls to the bottom once after async parse and sizing", function()
+    for _, virtual in ipairs { false, true } do
+      local view = MarkdownView { text = "", virtualized = virtual,
+        initial_scroll = "bottom", estimated_block_height = 15 }
+      view.async_parse_threshold = 1
+      view:set_text(string.rep("# Heading\n\n", 120))
+      view:ensure_layout()
+      view.size.x, view.size.y = 340, 120
+      run_core_threads_until(function() return not view.parsing end)
+      view:ensure_layout()
+      test.ok(view:is_near_bottom())
+      test.equal(view.scroll.y, view.scroll.to.y)
+      test.equal(view:is_near_top(), false)
+      view.scroll.y, view.scroll.to.y = 0, 0
+      view:ensure_layout()
+      test.ok(view:is_near_top())
+    end
+  end)
+
+  test.test("reparses dependent markdown boundaries on prepend", function()
+    for _, pair in ipairs {
+      { "Hello ", "world" }, { "- first\n\n", "- last" },
+      { "~~~lua\n\n", "code\n~~~" }, { "<!--\n\n", "hidden\n-->" },
+      { "Earlier\n\n", "---\nmeta\n---" },
+      { "a | b\n", "--- | ---\n1 | 2" },
+      { "[url]: https://example.com\n\n", "[example][url]" },
+      { "Footnote[^f]\n\n", "[^f]: note" }
+    } do
+      local view = MarkdownView { text = pair[2] }
+      view.size.x, view.size.y = 400, 90
+      test.equal(view:prepend_text(pair[1]), false)
+      local fresh = MarkdownView { text = pair[1] .. pair[2] }
+      fresh.size.x, fresh.size.y = 400, 90
+      test.equal(view:get_text(), fresh:get_text())
+      test.equal(#view.blocks, #fresh.blocks)
+      test.equal(view:ensure_layout().height, fresh:ensure_layout().height)
+    end
+  end)
+
+  test.test("keeps duplicate selections and measured blocks across repeated pages", function()
+    for _, virtual in ipairs { false, true } do
+      local view = MarkdownView { text = "Same", virtualized = virtual }
+      view.size.x, view.size.y = 360, 300
+      view.selection_anchor, view.selection_cursor = 1, 5
+      for i = 1, 3 do
+        test.ok(view:prepend_text("Same\n\n"))
+        test.equal(view.selection_anchor, 1 + i * 5)
+        test.equal(view:get_selected_text(), "Same")
+      end
+      local entry = view.virtual_block_cache[4]
+      test.ok(view:append_text("\n\nLast"))
+      if virtual then test.equal(view.virtual_block_cache[4], entry) end
+    end
+  end)
+
+  test.test("retains the source anchor after an asynchronous full reparse", function()
+    local view = MarkdownView { text = "First\n\nSecond\n\nLast", virtualized = true }
+    view.size.x, view.size.y = 400, 60
+    view:ensure_layout()
+    view.scroll.y = view.virtual_block_cache[1].step + style.padding.y + 2
+    view.scroll.to.y = view.scroll.y
+    local anchor = view:get_scroll_anchor()
+    view.async_parse_threshold = 1
+    test.equal(view:prepend_text("Earlier "), false)
+    run_core_threads_until(function() return not view.parsing end)
+    local restored = view:get_scroll_anchor()
+    test.equal(restored.block.text, "Second")
+    test.equal(restored.offset, anchor.offset)
+  end)
+
+  test.test("prepend during parsing retains newer edits and partial text", function()
+    local view = MarkdownView("")
+    view.async_parse_threshold = 1
+    view:set_text("Current")
+    view:set_partial_text("pending")
+    test.equal(view:prepend_text("Old\n\n"), false)
+    test.equal(view.partial_text, "pending")
+    view:commit_partial_text("\n\nNew")
+    run_core_threads_until(function() return not view.parsing end)
+    test.equal(view:get_text(), "Old\n\nCurrent\n\nNew")
+    test.equal(#view.blocks, 3)
+  end)
+
   test.test("parses large replacement text on a core thread", function()
     local view = MarkdownView("")
     view.async_parse_threshold = 1
