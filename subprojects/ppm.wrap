@@ -1,4 +1,4 @@
 [wrap-git]
 url = https://github.com/pragtical/plugin-manager.git
-revision = v2.0.0
+revision = v2.0.1
 depth = 1
