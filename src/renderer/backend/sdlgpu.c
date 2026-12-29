@@ -949,6 +949,20 @@ static Uint32 gpu_align_u32(Uint32 value, Uint32 alignment) {
   return (value + alignment - 1) & ~(alignment - 1);
 }
 
+static Uint32 gpu_upload_row_stride(Uint32 row_size) {
+#ifdef SDL_PLATFORM_APPLE
+  /* SDL 3.4.20 and 3.4.22 derive Metal upload pitch from the destination
+     width, ignoring pixels_per_row. Keep rows tightly packed so padding
+     isn't read as pixel data. The fix landed on main, but was still absent
+     from release-3.4.x when checked on 2026-12-29.
+     Remove this workaround once the minimum supported SDL includes the fix.
+     https://github.com/libsdl-org/SDL/commit/32f9c098d597dd29a9cb8cb5d0b5fd6fcc50aca4 */
+  return row_size;
+#else
+  return gpu_align_u32(row_size, GPU_TEXTURE_ROW_ALIGNMENT);
+#endif
+}
+
 static Uint32 gpu_grow_upload_size(Uint32 current, Uint32 required, Uint32 minimum) {
   Uint32 size = current > minimum ? current : minimum;
   while (size < required) {
@@ -1323,7 +1337,7 @@ static int gpu_collect_upload_regions(
       continue;
 
     Uint32 row_size = (Uint32) rect.w * bytes_per_pixel;
-    Uint32 row_stride = gpu_align_u32(row_size, GPU_TEXTURE_ROW_ALIGNMENT);
+    Uint32 row_stride = gpu_upload_row_stride(row_size);
     offset = gpu_align_u32(offset, GPU_TEXTURE_OFFSET_ALIGNMENT);
     Uint32 size = row_stride * rect.h;
     regions[region_count++] = (GpuUploadRegion) {
@@ -1483,7 +1497,7 @@ static GpuAtlasData *gpu_atlas_data(RenAtlas *atlas) {
 
 static Uint32 gpu_atlas_upload_size(GlyphMetric *metric, Uint32 *row_stride) {
   Uint32 row_size = metric->x1 * ren_glyphformat_bytes_per_pixel(EGlyphFormatColor);
-  *row_stride = gpu_align_u32(row_size, GPU_TEXTURE_ROW_ALIGNMENT);
+  *row_stride = gpu_upload_row_stride(row_size);
   return *row_stride * (metric->y1 - metric->y0);
 }
 
@@ -2278,7 +2292,7 @@ static bool gpu_queue_window_pixels(
 
   const int bytes_per_pixel = 4;
   Uint32 row_size = (Uint32) dst.w * bytes_per_pixel;
-  Uint32 row_stride = gpu_align_u32(row_size, GPU_TEXTURE_ROW_ALIGNMENT);
+  Uint32 row_stride = gpu_upload_row_stride(row_size);
   Uint32 transfer_offset = gpu_align_u32(data->pending_pixel_upload_size, GPU_TEXTURE_OFFSET_ALIGNMENT);
   Uint32 upload_size = row_stride * (Uint32) dst.h;
   Uint32 required_size = transfer_offset + upload_size;
@@ -2739,7 +2753,6 @@ static SDL_GPUShader *gpu_create_rect_shader(SDL_GPUDevice *device, bool vertex)
   SDL_GPUShaderCreateInfo createinfo;
   SDL_zero(createinfo);
   createinfo.stage = vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
-  createinfo.entrypoint = "main";
   createinfo.num_samplers = 0;
   createinfo.num_uniform_buffers = vertex ? 1 : 0;
 
@@ -3678,7 +3691,7 @@ static bool gpu_upload_pixels_to_bridge(
     return false;
 
   Uint32 row_size = (Uint32) dst.w * bytes_per_pixel;
-  Uint32 row_stride = gpu_align_u32(row_size, GPU_TEXTURE_ROW_ALIGNMENT);
+  Uint32 row_stride = gpu_upload_row_stride(row_size);
   Uint32 upload_size = row_stride * (Uint32) dst.h;
   gpu_ensure_bridge_transfer_buffer(device, frame, upload_size);
 
@@ -4639,6 +4652,10 @@ static SDL_GPUDevice *gpu_create_device(bool prefer_low_power) {
   if (!props)
     return NULL;
   if (!gpu_set_shader_properties(props) ||
+#ifdef SDL_PROP_GPU_DEVICE_CREATE_METAL_ALLOW_MACFAMILY1_BOOLEAN
+      /* Mac1 is supported as long as we don't write to sRGB textures. */
+      !SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_METAL_ALLOW_MACFAMILY1_BOOLEAN, true) ||
+#endif
       !SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, false) ||
       !SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_VERBOSE_BOOLEAN, false) ||
       !SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN, prefer_low_power)) {
