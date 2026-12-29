@@ -7,8 +7,8 @@ test.describe("transactions", function()
     ctx.root = os.tmpname()
     os.remove(ctx.root)
     test.ok(common.mkdirp(ctx.root .. PATHSEP .. "plugins" .. PATHSEP .. "transaction_test"))
-    local env = setmetatable({ USERDIR = ctx.root }, { __index = _G })
-    ctx.tx = assert(loadfile(DATADIR .. "/core/transactions.lua", "t", env))()
+    ctx.env = setmetatable({ USERDIR = ctx.root }, { __index = _G })
+    ctx.tx = assert(loadfile(DATADIR .. "/core/transactions.lua", "t", ctx.env))()
     -- Replace the isolated runner's window factory so tests never open a window.
     local index = 1
     while assert(debug.getupvalue(ctx.tx.run, index), "missing open_report") ~= "open_report" do
@@ -121,6 +121,69 @@ end
     test.equal(ctx.tx.get(script, { id = "next_run" }).state, "ready")
     test.ok(ctx.tx.run())
     test.equal(ctx.tx.get(script, { id = "next_run" }), nil)
+  end)
+
+  test.test("only Windows recovers abandoned claims with an explicit handler", function(ctx)
+    local file = assert(io.open(ctx.root .. "/plugins/transaction_test/apply.lua", "wb"))
+    file:write([[
+return function() error("must not run a second time") end,
+  function(id, payload, ctx)
+    assert(ctx.interrupted and payload == "batch" and id == "test")
+    return true
+  end
+]])
+    file:close()
+    local key = { id = "test", payload = "batch" }
+    test.ok(ctx.tx.register(script, key))
+    local path = ctx.root .. "/transactions/startup/" .. script .. ".test."
+    assert(os.rename(path .. "ready.lua", path .. "in_progress.lua"))
+    ctx.env.PLATFORM = "Linux"
+    test.not_ok(ctx.tx.run())
+    test.equal(ctx.tx.get(script, key).state, "in_progress")
+    ctx.env.PLATFORM = "Windows"
+    local lock = ctx.root .. PATHSEP .. "transactions" .. PATHSEP .. "startup" .. PATHSEP .. ".running"
+    assert(io.open(lock, "wb")):close()
+    ctx.env.os = setmetatable({ remove = function(p)
+      if p ~= lock then return os.remove(p) end
+      return nil, "sharing violation"
+    end }, { __index = os })
+    test.not_ok(ctx.tx.run())
+    test.equal(ctx.tx.get(script, key).state, "in_progress")
+    ctx.env.os = nil
+    test.ok(ctx.tx.run())
+    test.is_nil(ctx.tx.get(script, key))
+    test.is_nil(system.get_file_info(lock))
+  end)
+
+  test.test("Windows only retires a duplicate claim for the same published outcome", function(ctx)
+    ctx.env.PLATFORM = "Windows"
+    local file = assert(io.open(ctx.root .. "/plugins/transaction_test/apply.lua", "wb"))
+    file:write([[return function(_, payload, ctx)
+      assert(not ctx.interrupted and ctx.previous_failure.retry and payload.token == "one")
+      return true
+    end]])
+    file:close()
+    local base = ctx.root .. "/transactions/startup/" .. script
+    test.ok(ctx.tx.register(script, { payload = { token = "one" } }))
+    assert(os.rename(base .. ".ready.lua", base .. ".in_progress.lua"))
+    for _, token in ipairs { "two", "one" } do
+      file = assert(io.open(base .. ".ready.lua", "wb"))
+      file:write("return " .. common.serialize({
+        schema = 1, script = script, title = script, payload = { token = token },
+        last_failure = { retry = true, message = "locked" }
+      }))
+      file:close()
+      local ok, err = ctx.tx.run()
+      if token == "two" then
+        test.not_ok(ok)
+        test.contains(err, "multiple state files")
+        test.ok(system.get_file_info(base .. ".in_progress.lua"))
+        test.ok(system.get_file_info(base .. ".ready.lua"))
+      else
+        test.ok(ok, err)
+        test.is_nil(ctx.tx.get(script))
+      end
+    end
   end)
 
   test.test("defers a retryable handler until the next launch without losing the batch", function(ctx)

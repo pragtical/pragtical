@@ -41,6 +41,7 @@ local transactions = {}
 ---The runner passes a fresh context to each handler. Plugins do not construct it.
 ---@class core.transactions.context
 ---@field phase core.transactions.phase Phase in which this handler is running.
+---@field interrupted? boolean True when recovering an abandoned Windows request.
 ---@field previous_failure? core.transactions.failure Saved reason from the previous attempt, if any.
 ---@field private log fun(message: string)
 ---@field private last_message? string
@@ -70,7 +71,7 @@ function Context:yield()
   coroutine.yield()
 end
 
-local states = { "ready", "in_progress", "failed" }
+local states = { "in_progress", "ready", "failed" }
 
 ---Validate the handler name and optional ID before using them as a filename stem.
 local function stem_for(script, id)
@@ -109,13 +110,12 @@ end
 
 ---Read the one record for a stem and derive its state from the filename.
 ---When the caller supplies a script and ID, reject collisions with another key.
-local function read(phase, stem, script, id)
-  local record, filename
+local function read(phase, stem, script, id, recovering)
+  local record, filename, obsolete
   for _, state in ipairs(states) do
     local name = stem .. "." .. state .. ".lua"
     local path = root .. PATHSEP .. phase .. PATHSEP .. name
     if system.get_file_info(path) then
-      if record then return nil, "multiple state files for " .. stem end
       local data, err = storage.load(phase, name, root)
       if type(data) ~= "table" or data.schema ~= 1 or stem_for(data.script, data.id) ~= stem
         or type(data.title) ~= "string" then
@@ -125,8 +125,23 @@ local function read(phase, stem, script, id)
         return nil, "transaction filename collision: " .. stem
       end
       data.phase, data.state = phase, state
+      if record then
+        -- Publishing a failure can succeed before the old claim is removed.
+        -- Only the Windows runner holding the lease may finish that cleanup.
+        if not recovering or record.state ~= "in_progress"
+          or type(data.last_failure) ~= "table" or type(data.last_failure.message) ~= "string"
+          or record.script ~= data.script or record.id ~= data.id
+          or common.serialize(record.payload, { sort = true }) ~= common.serialize(data.payload, { sort = true }) then
+          return nil, "multiple state files for " .. stem
+        end
+        obsolete = filename
+      end
       record, filename = data, path
     end
+  end
+  if obsolete then
+    local ok, err = os.remove(obsolete)
+    if not ok then return nil, err end
   end
   return record, nil, filename
 end
@@ -170,6 +185,10 @@ end
 ---the failure in `ctx.previous_failure`. Only request a retry if replay is safe.
 ---Without `retry`, the failure is marked failed; `true` completes the request.
 ---Use `recovery_required = true` when manual recovery is needed; it overrides retry.
+---
+---On Windows a script may return a second function to recover an interrupted
+---request. It receives the same arguments with `ctx.interrupted = true`.
+---Only return the same function twice if it can safely resume partial work.
 ---@param script string Dotted handler path starting with `plugins.`, without the `.lua` extension.
 ---@param options? core.transactions.options
 ---@return boolean? ok
@@ -381,7 +400,7 @@ end
 ---Run pending handlers before editor initialization. A handler may return
 ---nil, { message = "...", retry = true } when it is safe to start the editor
 ---and retry on the next launch. This also leaves later requests queued.
----An interrupted claim or recovery_required failure is never silently replayed.
+---An interrupted Windows claim requires an explicit recovery handler.
 ---@param phase? core.transactions.phase
 ---@return boolean? ok
 ---@return string? err
@@ -389,7 +408,8 @@ function transactions.run(phase)
   phase = phase or "startup"
   local dir = root .. PATHSEP .. phase
   local ready, index = {}, 0
-  local active
+  local active, owner
+  local owner_path = dir .. PATHSEP .. ".running"
 
   ---Claim the next still-ready request from this run's snapshot under the queue guard.
   local function claim_next()
@@ -410,14 +430,37 @@ function transactions.run(phase)
   local record, err = locked(phase, false, function()
     local files, list_error = system.list_dir(dir)
     if not files then return nil, list_error end
+    local interrupted
     for _, file in ipairs(files) do
-      if file:match("%.in_progress%.lua$") then
-        return nil, "transaction in progress or interrupted: " .. file
+      local claim = file:match("^(.+)%.in_progress%.lua$")
+      if claim then
+        if PLATFORM ~= "Windows" or interrupted then
+          return nil, "transaction in progress or interrupted: " .. file
+        end
+        interrupted = claim
       end
       local stem = file:match("^(.+)%.ready%.lua$")
       if stem then ready[#ready + 1] = stem end
     end
     table.sort(ready)
+    if PLATFORM == "Windows" and (interrupted or #ready > 0) then
+      -- Windows denies deletion while another runner holds this file open.
+      -- A crash releases the handle without losing the transaction record.
+      if system.get_file_info(owner_path) and not os.remove(owner_path) then
+        return nil, "transaction in progress in another Pragtical instance"
+      end
+      local open_error
+      owner, open_error = io.open(owner_path, "wb")
+      if not owner then return nil, open_error end
+      if interrupted then
+        local data, read_error, path = read(phase, interrupted, nil, nil, true)
+        if not data then return nil, read_error end
+        if data.state == "in_progress" then
+          active = path
+          return data
+        end
+      end
+    end
     return claim_next()
   end)
   local report = record and open_report()
@@ -441,12 +484,17 @@ function transactions.run(phase)
     local path = USERDIR .. PATHSEP .. relative
     if not system.get_file_info(path) then path = DATADIR .. PATHSEP .. relative end
     ctx = setmetatable({ phase = phase, previous_failure = record.last_failure, log = log }, Context)
+    if record.state == "in_progress" then ctx.interrupted = true end
     title = "Executing transaction: " .. record.title
     log(title)
     redraw()
     local worker = coroutine.create(function()
-      ---@type core.transactions.handler
-      local handler = assert(loadfile(path, "t"))()
+      ---@type core.transactions.handler, core.transactions.handler?
+      local handler, recover = assert(loadfile(path, "t"))()
+      if ctx.interrupted then
+        assert(type(recover) == "function", "interrupted transaction requires manual recovery: " .. record.script)
+        handler = recover
+      end
       assert(type(handler) == "function", "transaction script must return a function")
       return handler(record.id or record.script, record.payload, ctx)
     end)
@@ -468,7 +516,7 @@ function transactions.run(phase)
     record, err = locked(phase, false, function()
       if not success then
         record.phase, record.state, record.last_failure = nil, nil, reason
-        local name = ready[index] .. (reason.retry == true and ".ready.lua" or ".failed.lua")
+        local name = stem_for(record.script, record.id) .. (reason.retry == true and ".ready.lua" or ".failed.lua")
         -- Keep the active marker until the complete failure record is published.
         local saved = publish(phase, name, record)
         if not saved then
@@ -488,6 +536,10 @@ function transactions.run(phase)
       log("Completed: " .. record.title)
       return claim_next()
     end)
+  end
+  if owner then
+    owner:close()
+    os.remove(owner_path)
   end
   if err then log("Stopped: " .. err) end
   title = err and "Startup transactions stopped" or deferred and "Startup transactions deferred"
