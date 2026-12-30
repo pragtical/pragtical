@@ -357,7 +357,12 @@ function LineWrapping.update_breaks(view, old_line1, old_line2, net_lines, edit_
   local first = indices[old_line1] or (#current / 2 + 1)
   local after = indices[old_line2 + 1] or (#current / 2 + 1)
   local pos, removed = first * 2 - 1, (after - first) * 2
-  common.splice(current, pos, removed, rows)
+  if removed == #current then
+    current = rows
+    view.wrapped_lines = rows
+  else
+    common.splice(current, pos, removed, rows)
+  end
   common.splice(view.wrapped_line_offsets, old_line1, old_line2 - old_line1 + 1, offsets)
   if net_lines ~= 0 then
     for i = pos + #rows, #current, 2 do current[i] = current[i] + net_lines end
@@ -560,10 +565,10 @@ function get_line_col_from_index_and_x(docview, idx, x)
   local default_font = docview:get_font()
   local _, indent_size = doc:get_indent_info()
   default_font:set_tab_size(indent_size)
-  for _, type, text in doc.highlighter:each_token(line, col) do
+  -- Nothing past the last possible caret position affects the hit test.
+  for _, type, text in doc.highlighter:each_token(line, col, row_end_col) do
     local font = get_font(default_font, type, indent_size)
     for char in common.utf8_graphemes(text) do
-      if i > row_end_col then return line, row_end_col end
       local w = get_width(font, char, xoffset)
       if xoffset + w >= x then
         local hit_col = x <= xoffset + w / 2 and i or i + #char
@@ -725,16 +730,15 @@ function DocView:get_col_x_offset(line, col, line_end)
     col = self.doc:get_grapheme_bounds(line, col)
   end
   local _, _, _, scol = get_line_idx_col_count(self, line, col, line_end)
-  local xoffset, i = (scol ~= 1 and self.wrapped_line_offsets[line] or 0), scol
+  local xoffset = scol ~= 1 and self.wrapped_line_offsets[line] or 0
+  if col == scol then return xoffset end
   local default_font = self:get_font()
   local _, indent_size = self.doc:get_indent_info()
   default_font:set_tab_size(indent_size)
-  for _, type, text in self.doc.highlighter:each_token(line, scol) do
+  for _, type, text in self.doc.highlighter:each_token(line, scol, col) do
     local font = get_font(default_font, type, indent_size)
     for char in common.utf8_graphemes(text) do
-      if i >= col then return xoffset end
       xoffset = xoffset + get_width(font, char, xoffset)
-      i = i + #char
     end
   end
   return xoffset
@@ -779,13 +783,16 @@ function DocView:draw_line_text(line, x, y)
   local idx, last = visible_rows(self, y, lh, first, count)
   if idx > last then return lh * count end
   local total_offset = self.wrapped_lines[idx * 2]
+  -- A single token can span the entire file. Slice only the visible rows.
+  local end_col
+  if last < first + count - 1 then end_col = self.wrapped_lines[(last + 1) * 2] end
   if idx > first then
     tx, ty = x + begin_width, ty + (idx - first) * lh
   end
   local _, indent_size = self.doc:get_indent_info()
   local search_selections = get_search_selections(self, line)
   default_font:set_tab_size(indent_size)
-  for _, type, text in self.doc.highlighter:each_token(line, total_offset) do
+  for _, type, text in self.doc.highlighter:each_token(line, total_offset, end_col) do
     local color = style.syntax[type] or style.syntax["normal"]
     local font = get_font(default_font, type, indent_size)
     if text:sub(-1) == "\n" then text = text:sub(1, -2) end

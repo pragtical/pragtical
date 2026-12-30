@@ -110,3 +110,29 @@ for _, native in ipairs { false, true } do
     end)
   end)
 end
+
+test.test("token lookups seek in both directions and follow replacement tokens", function()
+  local doc = Doc(nil, nil, true)
+  local highlighter = doc.highlighter
+  local line = { tokens = {} }
+  function highlighter:get_line() return line end
+  for _, word in ipairs { "é", "abc" } do
+    local tokens = {}
+    for i = 1, 1024 do
+      tokens[2*i - 1], tokens[2*i] = tostring(i), word
+    end
+    line.tokens = tokens
+    for _, n in ipairs { 1023, 257, 512, 1 } do
+      local col = (n - 1) * #word + 1
+      local index, first = highlighter:get_token_position(1, col + 1)
+      test.equal(index, n * 2 - 1)
+      test.equal(first, col)
+      local text = ""
+      for _, kind, part in highlighter:each_token(1, col, col + #word * 2) do
+        text = text .. kind .. part
+      end
+      test.equal(text, n .. word .. (n + 1) .. word)
+    end
+  end
+  doc:on_close()
+end)

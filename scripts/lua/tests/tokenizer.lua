@@ -2,9 +2,9 @@ local test = require "core.test"
 local config = require "core.config"
 local tokenizer = require "core.tokenizer"
 
-local function collect_each_token(tokens, scol)
+local function collect_each_token(tokens, scol, ecol)
   local items = {}
-  for _, type, text in tokenizer.each_token(tokens, scol) do
+  for _, type, text in tokenizer.each_token(tokens, scol, ecol) do
     table.insert(items, { type, text })
   end
   return items
@@ -509,6 +509,13 @@ test.describe("tokenizer", function()
 
     items = collect_each_token({ "keyword", "abc", "normal", " def" }, 8)
     test.same(items, {})
+
+    local tokens = { "keyword", "aé", "normal", " ", "number", "123" }
+    test.same(collect_each_token(tokens, 2, 6), {
+      { "keyword", "é" }, { "normal", " " }, { "number", "1" }
+    })
+    test.same(collect_each_token(tokens, nil, 4), { { "keyword", "aé" } })
+    test.same(collect_each_token(tokens, 5, 5), {})
   end)
 end)
 
