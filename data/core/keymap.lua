@@ -247,6 +247,8 @@ function keymap.on_key_pressed(k, ...)
 end
 
 function keymap.on_mouse_wheel(delta_y, delta_x, ...)
+  -- some callers only forward the vertical delta
+  delta_y, delta_x = delta_y or 0, delta_x or 0
   local y_direction = delta_y > 0 and "up" or "down"
   local x_direction = delta_x > 0 and "left" or "right"
   -- Try sending a "cumulative" event for both scroll directions
