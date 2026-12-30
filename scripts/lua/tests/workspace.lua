@@ -44,6 +44,9 @@ local function setup(platform, path, database, options, defer_load)
     root_view = {root_node = root}, run = function() end, threads = {}, background_threads = 0,
     exit = function(quit_fn, force) if force then quit_fn() end end
   }
+  function core.quit(force)
+    core.exit(function() core.quit_request = true end, force)
+  end
   core.menu_view = {DIVIDER = {}}
   function core.menu_view:register(_, entries) state.menu = entries[1].items end
   core.command_view = {}
@@ -471,6 +474,88 @@ test.describe("workspace storage directories", function()
       if session.active then active[#active + 1] = session.key end
     end
     test.same(active, {second})
+  end)
+end)
+
+test.describe("workspace quit confirmation", function()
+  local function edit(state, text, filename)
+    local doc = {
+      filename = filename,
+      is_dirty = function() return true end,
+      get_text = function() return text end
+    }
+    state.core.docs[#state.core.docs + 1] = doc
+    local view = state.open(filename)
+    view.doc = doc
+    return view
+  end
+
+  test.test("quit saves all untitled text in the active session before exiting", function()
+    local state = setup("Linux", "/projects/editor")
+    local key = assert(state.workspace.save_session("drafts"))
+    edit(state, "first")
+    edit(state, "second")
+    state.writes = {}
+    state.core.quit()
+    test.ok(state.core.quit_request)
+    test.same(write_keys(state), {key})
+    local views = state.db[state.module][key].documents.views
+    test.equal(views[1].unsaved.text, "first")
+    test.equal(views[2].unsaved.text, "second")
+  end)
+
+  test.test("the setting is available in Workspace and can keep the prompt", function()
+    local state = setup("Linux", "/projects/editor", nil, {save_untitled_on_quit = false})
+    local toggle
+    for _, item in ipairs(state.config.config_spec) do
+      if item.path == "save_untitled_on_quit" then toggle = item end
+    end
+    test.equal(toggle.type, "toggle")
+    test.ok(toggle.default)
+    edit(state, "first")
+    state.core.quit()
+    test.not_ok(state.core.quit_request)
+    test.same(state.writes, {})
+  end)
+
+  test.test("a dirty named file or a view missing from the snapshot keeps the prompt", function()
+    local state = setup("Linux", "/projects/editor")
+    edit(state, "first")
+    local other = edit(state, "second", "other.lua")
+    state.core.quit()
+    test.not_ok(state.core.quit_request)
+    other.doc.filename = nil
+    other.get_state = function() return nil end
+    state.core.quit()
+    test.not_ok(state.core.quit_request)
+    test.same(state.writes, {})
+  end)
+
+  test.test("pending restoration, a failed save or stale recovery keeps the prompt", function()
+    local state = setup("Linux", "/projects/editor", nil, nil, true)
+    edit(state, "draft")
+    state.core.quit()
+    test.not_ok(state.core.quit_request)
+    state.flush()
+    state.fail_save = true
+    state.core.quit()
+    test.not_ok(state.core.quit_request)
+    test.same(state.writes, {})
+    state.fail_save = false
+    state.storage.save(state.module, "recovery", snapshot("/projects/editor", "old", 1))
+    state.storage.clear = function() end
+    state.core.quit()
+    test.not_ok(state.core.quit_request)
+  end)
+
+  test.test("other exit requests still ask and a forced quit saves once", function()
+    local state = setup("Linux", "/projects/editor")
+    edit(state, "draft")
+    state.core.exit(function() error("restart should still prompt") end)
+    test.same(state.writes, {})
+    state.core.quit(true)
+    test.ok(state.core.quit_request)
+    test.same(write_keys(state), {"main"})
   end)
 end)
 
