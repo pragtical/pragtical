@@ -157,8 +157,8 @@ function Highlighter:get_line(idx)
 end
 
 
-function Highlighter:each_token(idx, scol)
-  return tokenizer.each_token(self:get_line(idx).tokens, scol)
+function Highlighter:each_token(idx, scol, ecol)
+  return tokenizer.each_token(self:get_line(idx).tokens, scol, ecol)
 end
 
 return Highlighter

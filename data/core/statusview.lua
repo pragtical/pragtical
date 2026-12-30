@@ -239,7 +239,8 @@ function StatusView:register_docview_items()
     get_item = function()
       local dv = core.active_view
       local line, col = dv.doc:get_selection()
-      if config.caret_column_mode == "char" then
+      -- A known ASCII line needs no recount from the start on each redraw.
+      if config.caret_column_mode == "char" and dv.doc.cache.ulen[line] ~= #dv.doc.lines[line] then
         col = dv.doc.lines[line]:ulen(1, col, true)
       end
       local tab_type, indent_size = dv.doc:get_indent_info()

@@ -516,15 +516,17 @@ function DocView:visual_row_from_position(line, col)
   end
 
   local row_count = model.line_row_count[line] or 1
-  local best = first
-  for row = first + 1, first + row_count - 1 do
-    if col >= model.rows[row].col then
-      best = row
+  -- One logical line can span hundreds of thousands of wrapped rows.
+  local low, high = first, first + row_count - 1
+  while low < high do
+    local mid = math.ceil((low + high) / 2)
+    if col >= model.rows[mid].col then
+      low = mid
     else
-      break
+      high = mid - 1
     end
   end
-  return best
+  return low
 end
 
 

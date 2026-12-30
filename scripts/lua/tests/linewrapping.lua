@@ -1008,12 +1008,27 @@ test.describe("word wrapping", function()
     check()
     view.doc:undo()
     check()
-    local lh = view:get_line_height()
+    local row, lh = 201, view:get_line_height()
+    local starts = view:get_line_wraps(1)
+    local highlighter = view.doc.highlighter
+    local each_token = highlighter.each_token
+    local limit = starts[row + math.ceil(view.size.y / lh) + 1]
+    function highlighter:each_token(line, scol, ecol)
+      test.ok(ecol and ecol <= limit, "requested offscreen text from a long token")
+      return each_token(self, line, scol, ecol)
+    end
     with_draw_text(function(calls)
-      local height = view:draw_line_text(1, 0, -200 * lh)
+      local height = view:draw_line_text(1, 0, -(row - 1) * lh)
       test.equal(height, wrapped_rows_for_line(view, 1) * lh)
       test.ok(#calls > 0 and #calls <= math.ceil(view.size.y / lh) + 2)
     end)
+    limit = starts[row + 1]
+    local col = view:get_visual_line_col_from_x(row, width / 2)
+    test.ok(col >= starts[row] and col < limit)
+    limit = col
+    local x = view:get_col_x_offset(1, col)
+    limit = starts[row + 1]
+    test.equal(view:get_visual_line_col_from_x(row, x), col)
   end)
 
   test.test("finished highlighting rewraps a long line when its font changes", function(c)

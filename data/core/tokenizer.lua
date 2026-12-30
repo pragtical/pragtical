@@ -585,9 +585,17 @@ local function token_iter(state, i)
   i = i + 2
   if i > state.tcount then return nil end
   local type, text = state.t[i], state.t[i + 1]
-  if state.col then
+  if state.remaining then
+    if state.remaining <= 0 then return nil end
+    local first = state.col or 1
+    if first > 1 or #text > state.remaining then
+      text = string.sub(text, first, first + state.remaining - 1)
+    end
+    state.remaining = state.remaining - #text
+    state.col = nil
+  elseif state.col then
     text = string.sub(text, state.col)
-    state.col = nil -- slice only once
+    state.col = nil
   end
   return i, type, text
 end
@@ -595,11 +603,12 @@ end
 ---Iterator for a sequence of tokens in the form {type, token, ...},
 ---returning each pair of token type and token string.
 ---@param t string[] List of tokens in the form {type, token, ...}
----@param scol? integer The starting offset of all combined tokens.
+---@param scol? integer First byte column in the combined tokens (inclusive).
+---@param ecol? integer End byte column in the combined tokens (exclusive).
 ---@return fun(state,idx):integer,string,string iterator
 ---@return table state
 ---@return integer idx
-function tokenizer.each_token(t, scol)
+function tokenizer.each_token(t, scol, ecol)
   local tcount, start, col = #t, 1, nil
   if scol then
     local ccol = 1
@@ -616,6 +625,7 @@ function tokenizer.each_token(t, scol)
     end
   end
   local state = {t = t, tcount = tcount, col = col}
+  if ecol then state.remaining = ecol - (scol or 1) end
   return token_iter, state, start - 2
 end
 
