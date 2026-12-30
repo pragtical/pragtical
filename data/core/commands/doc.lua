@@ -871,8 +871,10 @@ command.add(can_save, {
     if dv.doc.filename then
       text = dv.doc.filename
     elseif last_doc and last_doc.filename then
-      local dirname, filename = core.last_active_view.doc.abs_filename:match("(.*)[/\\](.+)$")
-      text = core.normalize_to_project_dir(dirname) .. PATHSEP
+      local path = last_doc.abs_filename or last_doc.filename
+      local dirname = common.dirname(common.normalize_path(path))
+      text = dirname and core.normalize_to_project_dir(dirname) or ""
+      if text ~= "" and text:sub(-1) ~= PATHSEP then text = text .. PATHSEP end
       if text == core.root_project().path then text = "" end
     end
     if not dv.doc.filename and dv.doc.suggested_extension then

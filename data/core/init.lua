@@ -539,7 +539,11 @@ function core.init()
           local file_abs = resolve_file_argument(arg_filename)
           if file_abs then
             table.insert(files, file_abs)
-            project_dir = common.dirname(file_abs)
+            project_dir = common.dirname(file_abs) or project_dir
+            -- C: alone refers to the drive's working directory.
+            if PATHSEP == "\\" and project_dir:match("^%a:$") then
+              project_dir = project_dir .. PATHSEP
+            end
           end
         end
       end
