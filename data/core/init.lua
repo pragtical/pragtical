@@ -539,7 +539,7 @@ function core.init()
           local file_abs = resolve_file_argument(arg_filename)
           if file_abs then
             table.insert(files, file_abs)
-            project_dir = file_abs:match("^(.+)[/\\].+$")
+            project_dir = common.dirname(file_abs)
           end
         end
       end
