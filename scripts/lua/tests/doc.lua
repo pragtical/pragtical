@@ -600,6 +600,19 @@ test.describe("document saving", function()
     end
   end
 
+  test.test("Save As handles root directories and parentless filenames", function(context)
+    core.active_view = DocView(Doc())
+    local root = PATHSEP == "\\" and "C:\\" or "/"
+    local previous = { filename = "notes.txt", abs_filename = root .. "notes.txt" }
+    core.last_active_view = { doc = previous }
+    test.ok(command.perform("doc:save-as"))
+    test.equal(context.options.text, root == core.root_project().path and "" or root)
+
+    previous.abs_filename = "notes.txt"
+    test.ok(command.perform("doc:save-as"))
+    test.equal(context.options.text, "")
+  end)
+
   test.test("disable_save leaves direct document saving available", function(context)
     local view = DocView(context.doc)
     view.disable_save = true

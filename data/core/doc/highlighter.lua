@@ -157,8 +157,32 @@ function Highlighter:get_line(idx)
 end
 
 
-function Highlighter:each_token(idx, scol)
-  return tokenizer.each_token(self:get_line(idx).tokens, scol)
+local function token_offsets(line, col)
+  if not col or col <= 256 or #line.tokens <= 512 then return end
+  -- Plugins may replace the token list on an existing line.
+  if not line.token_offsets or line.token_offsets.tokens ~= line.tokens then
+    line.token_offsets = { 1, tokens = line.tokens }
+  end
+  return line.token_offsets
+end
+
+
+---Locate a token for sequential scanning in either direction.
+---@param idx integer Line number
+---@param col integer Byte column
+---@return integer index Type index in the token array, or one past the end
+---@return integer first Starting byte column
+---@return string[] tokens
+function Highlighter:get_token_position(idx, col)
+  local line = self:get_line(idx)
+  local i, first = tokenizer.find_token(line.tokens, col, token_offsets(line, col))
+  return i, first, line.tokens
+end
+
+
+function Highlighter:each_token(idx, scol, ecol)
+  local line = self:get_line(idx)
+  return tokenizer.each_token(line.tokens, scol, ecol, token_offsets(line, scol))
 end
 
 return Highlighter

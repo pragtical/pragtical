@@ -136,6 +136,82 @@ test.describe("docview caret deadlines", function()
 end)
 
 test.describe("docview", function()
+  test.test("horizontal scrolling is bounded by visible text and shrinks after edits", function()
+    local view = make_view("short\n")
+    local doc = view.doc
+    local text = ("\téx"):rep(40)
+    doc:insert(1, 1, ("a\n"):rep(100) .. text)
+    view.scroll.to.x = 100000
+    view:clamp_scroll_position()
+    test.equal(view.scroll.to.x, 0)
+
+    view:scroll_to_line(101, false, true)
+    view:update_scrollbar()
+    local _, _, reserve = view.v_scrollbar:get_track_rect()
+    local width = view:get_col_x_offset(101, #doc.lines[101])
+    local limit = width + view:get_gutter_width() + style.padding.x + reserve - view.size.x
+    local x, y, w, h = view.h_scrollbar:get_thumb_rect()
+    test.ok(w > 0 and h > 0)
+    test.ok(view:on_mouse_pressed("left", x + w / 2, y + h / 2, 1))
+    view:on_mouse_moved(view.size.x, y + h / 2, view.size.x - x, 0)
+    view:on_mouse_released("left", view.size.x, y + h / 2)
+    test.near(view.scroll.to.x, limit)
+    view.scroll.x = limit
+    doc:remove(101, 1, 101, #text + 1)
+    view:update_scrollbar()
+    test.equal(view.scroll.x, 0)
+    test.equal(view.scroll.to.x, 0)
+  end)
+
+  test.test("scrollbar sizing does not tokenize or measure an entire huge line", function()
+    local text = ("W"):rep(100000)
+    local view = make_view(text .. "\n")
+    view.doc.highlighter.get_line = function() error("unexpected tokenization") end
+    view.get_col_x_offset = function() error("unexpected measurement") end
+    local width = view:get_h_scrollable_size()
+    local padding = view:get_gutter_width() + style.padding.x
+    test.near(width, view:get_font():get_width("W") * #text + padding)
+    test.equal(view:get_h_scrollable_size(), width)
+  end)
+
+  test.test("a clipped long line refines its width without losing the end", function()
+    local text = ("é"):rep(3000) .. ("W"):rep(6000) .. "\tend"
+    local view = make_view(text .. "\n")
+    view:update_scrollbar()
+    local function draw()
+      with_draw_text(function()
+        view:draw_line_text(1, view:get_line_screen_position(1))
+      end)
+      view:update_scrollbar()
+    end
+    draw()
+    local width = view:get_font():get_width(text)
+    test.near(view:get_col_x_offset(1, #text + 1), width)
+    view:scroll_to_make_visible(1, #text + 1, true)
+    draw()
+    test.near(view:get_h_scrollable_size(), width + view:get_gutter_width() + style.padding.x)
+    local x = view:get_line_screen_position(1, #text + 1)
+    test.ok(x >= view:get_gutter_width() and x < view.size.x)
+    view.doc:on_close()
+  end)
+
+  test.test("an offscreen caret jump survives clamping in a narrower viewport", function()
+    local view = make_view("a\n")
+    view.doc:insert(1, 1, ("a\n"):rep(100) .. ("W"):rep(1000))
+    view:scroll_to_make_visible(101, 950)
+    for _ = 1, 100 do view:update() end
+    local x, y = view:get_line_screen_position(101, 950)
+    test.ok(x >= view:get_gutter_width() and x < view.size.x)
+    test.ok(y >= 0 and y < view.size.y)
+    view:scroll_to_line(1, false, true)
+    local scroll = view.scroll.x
+    view:update_scrollbar()
+    test.equal(view.scroll.x, scroll)
+    view.scroll.x, view.scroll.to.x = 0, 0
+    view:update_scrollbar()
+    test.equal(select(4, view.h_scrollbar:get_track_rect()), 0)
+  end)
+
   test.test("visible selections keep their indices and ranges crossing the viewport", function()
     local view = make_view("a\n")
     for i = 2, 10 do view.doc.lines[i] = "b\n" end
@@ -428,6 +504,29 @@ test.describe("docview", function()
     end)
   end)
 
+  test.test("long-line search highlights are clipped at both ends", function()
+    local prefix = ("a"):rep(12000)
+    local view = make_view(prefix .. "café" .. ("b"):rep(12000) .. "\n")
+    local first, after = #prefix + 1, #prefix + 1 + #"café"
+    view.doc:set_selection(1, first, 1, after)
+    view.doc:add_search_selection(1, first, 1, after)
+    view.scroll.x = view:get_col_x_offset(1, first) - 20
+    local x, y = view:get_line_screen_position(1)
+    with_draw_text(function(calls)
+      view:draw_line_text(1, x, y)
+      local bytes, hit = 0, ""
+      for _, call in ipairs(calls) do
+        bytes = bytes + #call.text
+        if call.color == (style.search_selection_text or style.background) then
+          hit = hit .. call.text
+        end
+      end
+      test.equal(hit, "café")
+      test.ok(bytes < #prefix)
+    end)
+    view.doc:on_close()
+  end)
+
   test.test("draw_line_text slices from the correct syntax token", function()
     local first = string.rep("a", 2000)
     local second = string.rep("b", 8000)
@@ -549,12 +648,17 @@ test.describe("docview centering", function()
 
   test.test("scroll_to_line centers the middle of the line", function()
     local view = make_tall_view(200)
+    view.size.x = 120
+    view:update_scrollbar()
+    test.ok(select(4, view.h_scrollbar:get_track_rect()) > 0)
     view:scroll_to_line(100, false, true)
     test.ok(center_error(view, 100) <= 1)
   end)
 
   test.test("line markers stay centered on a minimum-size thumb throughout the file", function()
     local view = make_tall_view(1000)
+    -- The thumb spans the full height. Keep the horizontal track out of it.
+    view.size.x = 800
     local bar = view.v_scrollbar
     bar.minimum_thumb_size = 40
     for _, line in ipairs { 50, 500, 950 } do

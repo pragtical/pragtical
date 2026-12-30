@@ -703,7 +703,10 @@ end
 function DiffView:get_scrollable_size()
   local layout = self:get_aligned_layout()
   if not config.scroll_past_end then
-    local _, _, _, h_scroll = self.h_scrollbar:get_track_rect()
+    local _, _, _, a_scroll = self.doc_view_a.h_scrollbar:get_track_rect()
+    local _, _, _, b_scroll = self.doc_view_b.h_scrollbar:get_track_rect()
+    -- Both panes need the same vertical limit even if only one overflows.
+    local h_scroll = math.max(a_scroll, b_scroll)
     return layout.line_height * layout.total_rows + style.padding.y * 2 + h_scroll
   end
   return layout.line_height * (layout.total_rows - 1) + self.size.y
@@ -933,16 +936,9 @@ function DiffView:patch_views()
   end
 
   ---@param doc_view core.docview
-  ---@param is_a boolean
-  local function wrap_get_scrollable_size(doc_view, is_a)
-    doc_view.get_scrollable_size = function(self)
-      local layout = parent:get_aligned_layout()
-      if not config.scroll_past_end then
-        local _, _, _, h_scroll = self.h_scrollbar:get_track_rect()
-        return layout.line_height * layout.total_rows
-          + style.padding.y * 2 + h_scroll
-      end
-      return layout.line_height * (layout.total_rows - 1) + self.size.y
+  local function wrap_get_scrollable_size(doc_view)
+    doc_view.get_scrollable_size = function()
+      return parent:get_scrollable_size()
     end
   end
 
@@ -1144,7 +1140,7 @@ function DiffView:patch_views()
     wrap_content_rows(side.view, side.is_a)
     wrap_resolve_screen_position(side.view, side.is_a)
     wrap_get_visible_line_range(side.view, side.is_a)
-    wrap_get_scrollable_size(side.view, side.is_a)
+    wrap_get_scrollable_size(side.view)
     wrap_scroll_to_line(side.view, side.is_a)
     wrap_draw(side.view)
     wrap_doc_raw_insert(side.view)
