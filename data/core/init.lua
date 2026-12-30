@@ -277,6 +277,10 @@ end
 
 
 local function resolve_file_argument(argument)
+  -- On Windows, C:file is relative to drive C's working directory.
+  if PATHSEP == "\\" and argument:match("^%a:[^/\\]") then
+    return common.normalize_path(system.absolute_path(argument))
+  end
   local filename = common.normalize_path(argument)
   -- An absolute path may resolve to a different spelling or not exist yet.
   if common.is_absolute_path(filename) or system.absolute_path(filename) == filename then
