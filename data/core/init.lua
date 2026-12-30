@@ -276,6 +276,21 @@ local function strip_trailing_slash(filename)
 end
 
 
+local function resolve_file_argument(argument)
+  -- On Windows, C:file is relative to drive C's working directory.
+  if PATHSEP == "\\" and argument:match("^%a:[^/\\]") then
+    return common.normalize_path(system.absolute_path(argument))
+  end
+  local filename = common.normalize_path(argument)
+  -- An absolute path may resolve to a different spelling or not exist yet.
+  if common.is_absolute_path(filename) then
+    return filename
+  end
+  local cwd = system.absolute_path(".")
+  return cwd and cwd .. PATHSEP .. filename
+end
+
+
 -- create a directory using mkdir but may need to create the parent
 -- directories as well.
 local function create_user_directory()
@@ -521,17 +536,10 @@ function core.init()
       else
         -- on macOS we can get an argument like "-psn_0_52353" that we just ignore.
         if not ARGS[i]:match("^-psn") then
-          local filename = common.normalize_path(arg_filename)
-          local abs_filename = system.absolute_path(filename or "")
-          local file_abs
-          if filename == abs_filename then
-            file_abs = abs_filename
-          else
-            file_abs = system.absolute_path(".") .. PATHSEP .. filename
-          end
+          local file_abs = resolve_file_argument(arg_filename)
           if file_abs then
             table.insert(files, file_abs)
-            project_dir = file_abs:match("^(.+)[/\\].+$")
+            project_dir = common.dirname(file_abs)
           end
         end
       end
@@ -633,14 +641,7 @@ function core.init()
       local arg_filename = strip_trailing_slash(argument)
       local info = system.get_file_info(arg_filename) or {}
       if info.type ~= "dir" then
-        local filename = common.normalize_path(arg_filename)
-        local abs_filename = system.absolute_path(filename or "")
-        local file_abs
-        if filename == abs_filename then
-          file_abs = abs_filename
-        else
-          file_abs = system.absolute_path(".") .. PATHSEP .. filename
-        end
+        local file_abs = resolve_file_argument(arg_filename)
         if file_abs then
           table.insert(files, file_abs)
         end
