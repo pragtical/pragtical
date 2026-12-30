@@ -49,12 +49,6 @@ function DocView:__tostring() return "DocView" end
 
 DocView.context = "session"
 
-local function trim_token_to_col(text, col, max_col)
-  local length = max_col - col + 1
-  if length >= #text then return text end
-  return text:sub(1, length)
-end
-
 ---Resolve a visual row and horizontal target to a document position.
 ---@param dv core.docview
 ---@param row integer Visual row
@@ -362,7 +356,10 @@ function DocView:rebuild_visual_lines(from_line)
   end
 
   local previous = self.visual_lines
-  local rows, line_to_first_row, line_row_count
+  -- Keep parallel arrays so a long wrapped line does not allocate a
+  -- separate table for every visual row on every keystroke.
+  local row_lines, row_cols = {}, {}
+  local line_to_first_row, line_row_count = {}, {}
 
   if previous and from_line and from_line > 1 then
     local copy_until = from_line - 1
@@ -385,14 +382,11 @@ function DocView:rebuild_visual_lines(from_line)
       end
     end
 
-    rows = {}
-    line_to_first_row = {}
-    line_row_count = {}
     for row = 1, row_limit do
       if previous.identity then
-        rows[row] = { line = row, col = 1 }
+        row_lines[row], row_cols[row] = row, 1
       else
-        rows[row] = previous.rows[row]
+        row_lines[row], row_cols[row] = previous.row_lines[row], previous.row_cols[row]
       end
     end
     for line = 1, copy_until do
@@ -406,9 +400,6 @@ function DocView:rebuild_visual_lines(from_line)
     end
   else
     from_line = 1
-    rows = {}
-    line_to_first_row = {}
-    line_row_count = {}
   end
 
   for line = from_line, #self.doc.lines do
@@ -424,22 +415,24 @@ function DocView:rebuild_visual_lines(from_line)
         starts = copy
       end
 
-      line_to_first_row[line] = #rows + 1
+      local base = #row_lines
+      line_to_first_row[line] = base + 1
       line_row_count[line] = #starts
       for i = 1, #starts do
-        rows[#rows + 1] = { line = line, col = starts[i] }
+        row_lines[base + i], row_cols[base + i] = line, starts[i]
       end
     end
   end
 
-  if #rows == 0 then
-    rows[1] = { line = 1, col = 1 }
+  if #row_lines == 0 then
+    row_lines[1], row_cols[1] = 1, 1
     line_to_first_row[1] = 1
     line_row_count[1] = 1
   end
 
   self.visual_lines = {
-    rows = rows,
+    row_lines = row_lines,
+    row_cols = row_cols,
     line_to_first_row = line_to_first_row,
     line_row_count = line_row_count,
     hidden_lines = hidden
@@ -467,7 +460,7 @@ end
 ---@return integer count
 function DocView:visual_line_count()
   local model = self:get_visual_lines()
-  return model.identity and model.line_count or #model.rows
+  return model.identity and model.line_count or #model.row_lines
 end
 
 
@@ -481,10 +474,8 @@ function DocView:visual_position_from_row(row)
     row = common.clamp(row, 1, model.line_count)
     return row, 1
   end
-  local rows = model.rows
-  row = common.clamp(row, 1, #rows)
-  local item = rows[row]
-  return item.line, item.col
+  row = common.clamp(row, 1, #model.row_lines)
+  return model.row_lines[row], model.row_cols[row]
 end
 
 
@@ -501,7 +492,7 @@ function DocView:visual_row_from_position(line, col)
     return common.clamp(line, 1, model.line_count)
   end
   if line > #self.doc.lines then
-    return #model.rows + 1
+    return #model.row_lines + 1
   end
   local first = model.line_to_first_row[line]
   if not first then
@@ -520,7 +511,7 @@ function DocView:visual_row_from_position(line, col)
   local low, high = first, first + row_count - 1
   while low < high do
     local mid = math.ceil((low + high) / 2)
-    if col >= model.rows[mid].col then
+    if col >= model.row_cols[mid] then
       low = mid
     else
       high = mid - 1
@@ -774,7 +765,8 @@ function DocView:get_col_x_offset(line, col)
   end
   default_font:set_tab_size(indent_size)
   local scol = column > 1 and column or nil
-  for _, type, text in self.doc.highlighter:each_token(line, scol) do
+  local ecol = line_len > CACHE_LINE_LEN and col or nil
+  for _, type, text in self.doc.highlighter:each_token(line, scol, ecol) do
     local font = style.syntax_fonts[type] or default_font
     if font ~= default_font then font:set_tab_size(indent_size) end
     local length = #text
@@ -788,24 +780,12 @@ function DocView:get_col_x_offset(line, col)
         return xoffset
       end
     else
-      if line_len > CACHE_LINE_LEN then
-        local chunk = text:sub(1, col - column)
-        xoffset = xoffset + font:get_width(chunk, {tab_offset = xoffset})
-        column = col
-        if cache[line] then
-          cache[line][column] = xoffset
-        end
-        return xoffset
-      end
       for char in common.utf8_graphemes(text) do
         if column >= col then
           return xoffset
         end
         xoffset = xoffset + font:get_width(char, {tab_offset = xoffset})
         column = column + #char
-        if line_len > CACHE_LINE_LEN and cache[line] then
-          cache[line][column] = xoffset
-        end
       end
     end
   end
@@ -832,7 +812,28 @@ function DocView:get_x_offset_col(line, x)
   -- code logic intact
   if line_len > CACHE_LINE_LEN then
     local low = 1
-    local high = self.doc:get_grapheme_bounds(line, line_len)
+    -- A probe halfway through a huge line can measure megabytes after
+    -- each edit. Start at a cached sample and grow the range as needed.
+    local entry = self.doc.cache.col_x[line]
+    if entry and entry.uniform then
+      -- Refresh the samples if fonts, syntax or indentation changed.
+      self:get_col_x_offset(line, 1)
+      entry = self.doc.cache.col_x[line]
+    end
+    if entry and entry.uniform then
+      local blocks = entry.blocks
+      local last = #blocks.x
+      while low < last do
+        local mid = math.ceil((low + last) / 2)
+        if blocks.x[mid] >= x then last = mid - 1 else low = mid end
+      end
+      low = blocks.cols[low]
+    end
+    local span = 512
+    while low + span < line_len and self:get_col_x_offset(line, low + span) < x do
+      span = span * 2
+    end
+    local high = self.doc:get_grapheme_bounds(line, math.min(low + span, line_len))
 
     while low < high do
       local mid = self.doc:get_grapheme_bounds(line, math.floor((low + high) / 2))
@@ -1316,47 +1317,27 @@ function DocView:draw_line_text(line, x, y)
   local line_len = #line_text
   local line_ends_with_newline = line_text:byte(line_len) == 10
   local visible_col1, visible_col2
-  if line_len > CACHE_LINE_LEN and #search_selections == 0 then
+  if line_len > CACHE_LINE_LEN then
     local gw = self:get_gutter_width()
     local visible_width = math.max(0, self.size.x - gw)
     local left_x = math.max(0, self.scroll.x - LONG_LINE_EXTRA_PIXELS)
     local right_x = self.scroll.x + visible_width + LONG_LINE_EXTRA_PIXELS
     visible_col1 = self:get_x_offset_col(line, left_x)
     local _, after = self.doc:get_grapheme_bounds(line, self:get_x_offset_col(line, right_x))
-    visible_col2 = after - 1
+    visible_col2 = after
     tx = x + self:get_col_x_offset(line, visible_col1)
     col = visible_col1
   end
-  local token_start_col = 1
-  for _, type, text in self.doc.highlighter:each_token(line) do
-    local token_col = token_start_col
-    token_start_col = token_start_col + #text
-    if visible_col1 then
-      local token_end = token_start_col - 1
-      if token_end < visible_col1 then goto continue end
-      if token_col < visible_col1 then
-        text = text:sub(visible_col1 - token_col + 1)
-        token_col = visible_col1
-      end
-      col = token_col
-    end
+  for _, type, text in self.doc.highlighter:each_token(line, visible_col1, visible_col2) do
+    local font = style.syntax_fonts[type] or default_font
+    if font ~= default_font then font:set_tab_size(indent_size) end
+    -- Do not render the terminating newline.
+    if line_ends_with_newline and col + #text > line_len then text = text:sub(1, -2) end
     if #search_selections == 0 then
       local color = style.syntax[type] or style.syntax["normal"]
-      local font = style.syntax_fonts[type] or default_font
-      if font ~= default_font then font:set_tab_size(indent_size) end
-      -- do not render newline, fixes issue #1164
-      if line_ends_with_newline and token_start_col > line_len then text = text:sub(1, -2) end
-      if visible_col2 then
-        if col > visible_col2 then break end
-        text = trim_token_to_col(text, col, visible_col2)
-        col = col + #text
-      end
       tx = renderer.draw_text(font, text, tx, ty, color, {tab_offset = tx - start_tx})
-      if tx > self.position.x + self.size.x then break end
+      col = col + #text
     else
-      local font = style.syntax_fonts[type] or default_font
-      if font ~= default_font then font:set_tab_size(indent_size) end
-      if line_ends_with_newline and token_start_col > line_len then text = text:sub(1, -2) end
       local i = 1
       local len = #text
 
@@ -1385,7 +1366,7 @@ function DocView:draw_line_text(line, x, y)
         if tx > self.position.x + self.size.x then break end
       end
     end
-    ::continue::
+    if tx > self.position.x + self.size.x then break end
   end
   return self:get_line_height()
 end

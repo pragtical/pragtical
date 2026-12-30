@@ -357,7 +357,12 @@ function LineWrapping.update_breaks(view, old_line1, old_line2, net_lines, edit_
   local first = indices[old_line1] or (#current / 2 + 1)
   local after = indices[old_line2 + 1] or (#current / 2 + 1)
   local pos, removed = first * 2 - 1, (after - first) * 2
-  common.splice(current, pos, removed, rows)
+  if removed == #current then
+    current = rows
+    view.wrapped_lines = rows
+  else
+    common.splice(current, pos, removed, rows)
+  end
   common.splice(view.wrapped_line_offsets, old_line1, old_line2 - old_line1 + 1, offsets)
   if net_lines ~= 0 then
     for i = pos + #rows, #current, 2 do current[i] = current[i] + net_lines end

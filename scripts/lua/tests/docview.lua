@@ -428,6 +428,29 @@ test.describe("docview", function()
     end)
   end)
 
+  test.test("long-line search highlights are clipped at both ends", function()
+    local prefix = ("a"):rep(12000)
+    local view = make_view(prefix .. "café" .. ("b"):rep(12000) .. "\n")
+    local first, after = #prefix + 1, #prefix + 1 + #"café"
+    view.doc:set_selection(1, first, 1, after)
+    view.doc:add_search_selection(1, first, 1, after)
+    view.scroll.x = view:get_col_x_offset(1, first) - 20
+    local x, y = view:get_line_screen_position(1)
+    with_draw_text(function(calls)
+      view:draw_line_text(1, x, y)
+      local bytes, hit = 0, ""
+      for _, call in ipairs(calls) do
+        bytes = bytes + #call.text
+        if call.color == (style.search_selection_text or style.background) then
+          hit = hit .. call.text
+        end
+      end
+      test.equal(hit, "café")
+      test.ok(bytes < #prefix)
+    end)
+    view.doc:on_close()
+  end)
+
   test.test("draw_line_text slices from the correct syntax token", function()
     local first = string.rep("a", 2000)
     local second = string.rep("b", 8000)

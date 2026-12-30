@@ -600,31 +600,54 @@ local function token_iter(state, i)
   return i, type, text
 end
 
+-- Record one byte offset per 256 token pairs as we visit them. A new
+-- highlighter result owns a new index, even when a resume reuses its array.
+local TOKEN_STRIDE = 512
+
+---Find the token containing a byte column and its starting column.
+---@param t string[]
+---@param col integer
+---@param offsets? integer[]
+---@return integer index
+---@return integer first
+function tokenizer.find_token(t, col, offsets)
+  local start, first = 1, 1
+  if offsets and #offsets > 0 then
+    local low, high = 1, #offsets
+    while low < high do
+      local mid = math.ceil((low + high) / 2)
+      if offsets[mid] > col then high = mid - 1 else low = mid end
+    end
+    start, first = (low - 1) * TOKEN_STRIDE + 1, offsets[low]
+  end
+  for i = start, #t, 2 do
+    if offsets and i % TOKEN_STRIDE == 1 then
+      offsets[(i - 1) / TOKEN_STRIDE + 1] = first
+    end
+    local after = first + #t[i + 1]
+    if col < after then return i, first end
+    first = after
+  end
+  return #t + 1, first
+end
+
 ---Iterator for a sequence of tokens in the form {type, token, ...},
 ---returning each pair of token type and token string.
 ---@param t string[] List of tokens in the form {type, token, ...}
 ---@param scol? integer First byte column in the combined tokens (inclusive).
 ---@param ecol? integer End byte column in the combined tokens (exclusive).
+---@param offsets? integer[] Sparse byte offsets for this token list.
 ---@return fun(state,idx):integer,string,string iterator
 ---@return table state
 ---@return integer idx
-function tokenizer.each_token(t, scol, ecol)
-  local tcount, start, col = #t, 1, nil
+function tokenizer.each_token(t, scol, ecol, offsets)
+  local start, col = 1, nil
   if scol then
-    local ccol = 1
-    start = tcount + 2
-    for i=1, tcount, 2 do
-      local text = t[i+1]
-      local len = #text
-      if scol <= (ccol + len - 1) then
-        start = i
-        col = scol - ccol + 1
-        break
-      end
-      ccol = ccol + len
-    end
+    local first
+    start, first = tokenizer.find_token(t, scol, offsets)
+    col = scol - first + 1
   end
-  local state = {t = t, tcount = tcount, col = col}
+  local state = {t = t, tcount = #t, col = col}
   if ecol then state.remaining = ecol - (scol or 1) end
   return token_iter, state, start - 2
 end
