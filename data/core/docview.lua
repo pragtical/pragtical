@@ -9,6 +9,7 @@ local View = require "core.view"
 
 local CACHE_LINE_LEN = 500
 local LONG_LINE_EXTRA_PIXELS = 2000
+local SAMPLED_LINE_LEN = 4096
 
 local IME_VIEW = nil
 local IME_STATE = {line1 = 0, col1 = 0, line2 = 0, col2 = 0, w = 0, h = 0}
@@ -38,6 +39,8 @@ local IME_STATE = {line1 = 0, col1 = 0, line2 = 0, col2 = 0, w = 0, h = 0}
 ---@field cache_font renderer.font
 ---@field cache_font_size number
 ---@field cache_indent_size integer
+---@field line_width_cache table?
+---@field pending_h_scroll {line:integer, col:integer, x:number, scroll_y:number}?
 ---@field mouse_selecting table?
 ---@field last_line1 integer
 ---@field last_col1 integer
@@ -241,10 +244,142 @@ function DocView:get_scrollable_size()
 end
 
 
----Get the scrollable width (infinite for horizontal scrolling).
----@return number width Always returns math.huge
+-- Two views of the same document can use different fonts and show different rows.
+local function get_line_width_cache(self)
+  local font = self:get_font()
+  local _, indent_size = self.doc:get_indent_info()
+  local cache = self.line_width_cache
+  local metrics_changed = cache and (cache.font ~= font
+    or cache.font_size ~= font:get_size() or cache.indent_size ~= indent_size)
+  if cache and not metrics_changed then
+    for kind, syntax_font in pairs(style.syntax_fonts) do
+      local saved = cache.syntax_fonts[kind]
+      if not saved or saved.font ~= syntax_font or saved.size ~= syntax_font:get_size() then
+        metrics_changed = true
+        break
+      end
+    end
+    for kind in pairs(cache.syntax_fonts) do
+      if not style.syntax_fonts[kind] then
+        metrics_changed = true
+        break
+      end
+    end
+  end
+  if not cache or cache.doc ~= self.doc or metrics_changed then
+    -- Drawing a clipped suffix also relies on cached offsets for its prefix.
+    if metrics_changed then self.doc.cache.col_x = {} end
+    cache = {
+      doc = self.doc, font = font,
+      font_size = font:get_size(), indent_size = indent_size,
+      char_width = font:get_width("W"), syntax_fonts = {}, lines = {},
+      single_font = not next(style.syntax_fonts) and font.has_ligatures and not font:has_ligatures()
+    }
+    for kind, syntax_font in pairs(style.syntax_fonts) do
+      cache.syntax_fonts[kind] = { font = syntax_font, size = syntax_font:get_size() }
+    end
+    self.line_width_cache = cache
+  end
+  return cache
+end
+
+
+local function line_text_length(text)
+  return #text - (text:byte(-1) == 10 and 1 or 0)
+end
+
+
+---Get the width of the visible text, including the gutter and right padding.
+---Keep measurements only for the current viewport, even on very large files.
+---@return number
 function DocView:get_h_scrollable_size()
-  return math.huge
+  local cache = get_line_width_cache(self)
+  local first, last = self:get_visible_line_range()
+  local model = self:get_visual_lines()
+  local retained = cache.lines
+  if cache.first ~= first or cache.last ~= last or cache.model ~= model then
+    if cache.model ~= model then cache.widest = nil end
+    retained = {}
+    cache.first, cache.last, cache.model = first, last, model
+  end
+
+  local top, bottom = self.position.y, self.position.y + self.size.y
+  local width, widest = 0, nil
+  local pending = self.pending_h_scroll
+  cache.font:set_tab_size(cache.indent_size)
+  for row = first, last do
+    local line = self:visual_position_from_row(row)
+    if not line or not self.doc.lines[line] then goto continue end
+    -- Aligned diffs can map a gap at either edge to an offscreen line.
+    if row == first or row == last then
+      local _, y = self:get_line_screen_position(line)
+      if y >= bottom or (y < top and y + self:get_line_visual_height(line) <= top) then
+        goto continue
+      end
+    end
+    local text = self.doc:get_utf8_line(line)
+    local entry = cache.lines[line]
+    if not entry or entry.text ~= text
+      or (not cache.single_font and entry.highlighted ~= self.doc.highlighter.lines[line]) then
+      local length = line_text_length(text)
+      entry = { text = text }
+      if length >= SAMPLED_LINE_LEN then
+        -- Never tokenize or measure a huge line just to position the thumb.
+        entry.width = length * cache.char_width
+        entry.estimated = true
+      elseif cache.single_font then
+        entry.width = cache.font:get_width(text:sub(1, length))
+      else
+        entry.width = self:get_col_x_offset(line, length + 1)
+      end
+      if not cache.single_font then entry.highlighted = self.doc.highlighter.lines[line] end
+    end
+    if entry.estimated and pending and pending.line == line and pending.x >= entry.width then
+      entry.width, entry.sampled = pending.x, true
+    end
+    retained[line] = entry
+    if entry.width > width then width, widest = entry.width, line end
+    ::continue::
+  end
+  cache.lines = retained
+
+  -- Moving vertically should not move the viewport sideways. Release the
+  -- previous range at the left edge, or when its line is visible again.
+  if (self.scroll.x > 0 or self.scroll.to.x > 0) and cache.widest
+    and not retained[cache.widest] and cache.width > width then
+    width = cache.width
+  else
+    cache.width, cache.widest = width, widest
+  end
+  if width == 0 then return 0 end
+  local _, _, scroll_w = self.v_scrollbar:get_track_rect()
+  return width + self:get_gutter_width() + style.padding.x + scroll_w
+end
+
+
+---Update the inherited scrollbars and constrain scrolling to visible content.
+function DocView:update_scrollbar()
+  DocView.super.update_scrollbar(self)
+
+  -- A jump can request horizontal scrolling before the target line is visible.
+  -- Retry once it enters the viewport, after the new scrollbar height is known.
+  local pending = self.pending_h_scroll
+  if pending and self.doc.lines[pending.line] then
+    local lh = self:get_line_height()
+    local row = self:get_content_row(pending.line, pending.col)
+    local y = row and (row - 1) * lh + style.padding.y - self.scroll.y
+    if y and y + lh > 0 and y < self.size.y then
+      self:scroll_to_make_visible(pending.line, pending.col)
+      self.pending_h_scroll = nil
+    end
+  end
+
+  local max_scroll = math.max(0, self.h_scrollbar.rect.scrollable - self.size.x)
+  self.scroll.to.x = common.clamp(self.scroll.to.x, 0, max_scroll)
+  local x = common.clamp(self.scroll.x, 0, max_scroll)
+  if x ~= self.scroll.x then core.redraw = true end
+  self.scroll.x = x
+  self.h_scrollbar:set_percent(max_scroll > 0 and x / max_scroll or 0)
 end
 
 
@@ -684,19 +819,44 @@ local function can_sample_widths(font, tokens)
   return true
 end
 
+-- On a long scrollbar jump most of the skipped text can be printable ASCII.
+-- Check the actual advances once, including any fallback fonts.
+local function fixed_ascii_advance(font)
+  local advance = font:get_width(" ")
+  for byte = 33, 126 do
+    if font:get_width(string.char(byte)) ~= advance then return false end
+  end
+  return advance
+end
+
+local function printable_ascii(text, first, last)
+  for i = first, last do
+    local byte = text:byte(i)
+    if byte < 32 or byte > 126 then return false end
+  end
+  return true
+end
+
 local function sampled_offset(blocks, col)
   local text, font = blocks.text, blocks.font
   local cols, x = blocks.cols, blocks.x
   local last = #cols
+  if col - cols[last] >= SAMPLED_LINE_LEN and blocks.advance == nil then
+    blocks.advance = fixed_ascii_advance(font)
+  end
   while cols[last] + 512 <= col do
+    local start, offset = cols[last], x[last]
     -- Split between ASCII characters, away from combining sequences and
     -- runs that need contextual shaping even with ligatures disabled.
-    local boundary = text:find("[%z\1-\127][%z\1-\127]", cols[last] + 511)
+    local boundary = text:find("[%z\1-\127][%z\1-\127]", start + 511)
     if not boundary or boundary >= col then break end
-    local start, offset = cols[last], x[last]
     last = last + 1
     cols[last] = boundary + 1
-    x[last] = offset + font:get_width(text:sub(start, boundary), { tab_offset = offset })
+    if blocks.advance and boundary == start + 511 and printable_ascii(text, start, boundary) then
+      x[last] = offset + 512 * blocks.advance
+    else
+      x[last] = offset + font:get_width(text:sub(start, boundary), { tab_offset = offset })
+    end
   end
   local low = 1
   while low < last do
@@ -727,7 +887,7 @@ function DocView:get_col_x_offset(line, col)
     -- A cold get_line can invalidate col_x in Highlighter:update_notify.
     local highlighted = self.doc.highlighter:get_line(line)
     local entry = cache[line]
-    if line_len >= 4096 and not self.doc.binary then
+    if line_len >= SAMPLED_LINE_LEN and not self.doc.binary then
       if not entry or entry.highlighted ~= highlighted or entry.font ~= default_font then
         entry = { highlighted = highlighted, font = default_font,
           uniform = can_sample_widths(default_font, highlighted.tokens),
@@ -936,6 +1096,7 @@ function DocView:scroll_to_line(line, ignore_if_visible, instant, col)
   local min, max = self:get_visible_line_range()
   local row = self:visual_row_from_position(line, col)
   if not (ignore_if_visible and row > min and row < max) then
+    self.pending_h_scroll = nil
     local _, y = self:get_line_screen_position(line, col)
     local _, oy = self:get_content_offset()
     local lh = self:get_line_height()
@@ -989,6 +1150,14 @@ function DocView:scroll_to_make_visible(line, col, instant)
     self.scroll.to.x = xsup - size_x
   elseif xinf < self.scroll.x then
     self.scroll.to.x = math.max(0, xinf)
+  end
+
+  -- The old viewport can be narrower than the destination of a caret jump.
+  if ly < self.position.y or ly + lh > self.position.y + self.size.y - scroll_h
+    or (xoffset + gw > size_x and #self.doc.lines[line] >= SAMPLED_LINE_LEN) then
+    self.pending_h_scroll = { line = line, col = col, x = xoffset, scroll_y = self.scroll.to.y }
+  else
+    self.pending_h_scroll = nil
   end
 
   if instant then
@@ -1195,6 +1364,10 @@ end
 ---Update the view state each frame.
 ---Handles cache invalidation, auto-scrolling to caret, and blink timing.
 function DocView:update()
+  if self.pending_h_scroll and (self.pending_h_scroll.scroll_y ~= self.scroll.to.y
+    or not self.doc.lines[self.pending_h_scroll.line]) then
+    self.pending_h_scroll = nil
+  end
   local line1, col1, line2, col2 = self.doc:get_selection()
   local change_id = self.doc.get_change_id and self.doc:get_change_id()
   if self.visual_lines_change_id ~= change_id then
@@ -1241,6 +1414,7 @@ function DocView:update()
   self:update_ime_location()
 
   DocView.super.update(self)
+  if self.pending_h_scroll then self.pending_h_scroll.scroll_y = self.scroll.to.y end
 end
 
 
@@ -1367,6 +1541,30 @@ function DocView:draw_line_text(line, x, y)
       end
     end
     if tx > self.position.x + self.size.x then break end
+  end
+  -- A clipped prefix is not the full line. Refine the estimate from the
+  -- rendered end, or extend it when tabs make the text wider than expected.
+  local cache = self.line_width_cache
+  local entry = cache and cache.lines[line]
+  if entry and entry.estimated and entry.text == line_text then
+    -- Drawing can be the first request for this line's tokens.
+    if not cache.single_font then entry.highlighted = self.doc.highlighter.lines[line] end
+    local length = line_text_length(line_text)
+    local width = tx - start_tx
+    if col > length then
+      entry.estimated = false
+    elseif col > 1 and (not entry.sampled or width >= entry.width) then
+      -- Use the rendered prefix to account for tabs and multibyte text.
+      -- Keep the thumb stable during a drag unless the range runs out.
+      width = math.ceil(width * length / (col - 1))
+      entry.sampled = true
+    else
+      width = entry.width
+    end
+    if width ~= entry.width then
+      entry.width = width
+      core.redraw = true
+    end
   end
   return self:get_line_height()
 end
