@@ -198,6 +198,21 @@ test.describe("diffview line wrapping", function()
     test.equal(view.doc_view_b.scroll.y, view.scroll.y)
   end)
 
+  test.test("a horizontal scrollbar in one pane reserves space in both", function()
+    local view = DiffView.string_to_string(("W"):rep(100) .. "\ntail", "short\ntail", "a", "b", true)
+    configure_view(view)
+    config.scroll_past_end = false
+    local a, b = view.doc_view_a, view.doc_view_b
+    local height = view:get_scrollable_size()
+    a:update_scrollbar()
+    b:update_scrollbar()
+    local _, _, _, bar = a.h_scrollbar:get_track_rect()
+    test.ok(bar > 0)
+    test.equal(select(4, b.h_scrollbar:get_track_rect()), 0)
+    test.equal(view:get_scrollable_size(), height + bar)
+    test.equal(a:get_scrollable_size(), b:get_scrollable_size())
+  end)
+
   test.test("change bands and inline changes follow wrapped rows", function()
     local view = make_aligned_diff()
     local a = view.doc_view_a
