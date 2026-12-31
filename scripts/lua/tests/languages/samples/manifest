@@ -17,7 +17,7 @@ return {
   { path = "016_c3.c3", name = "C3", files = "%.c3$|%.c3i$|%.c3t$" },
   { path = "Caddyfile", name = "Caddyfile", files = "/Caddyfile$|^Caddyfile$" },
   { path = "017_carbon.carbon", name = "Carbon", files = "%.carbon$" },
-  { path = "018_clojure.clj", name = "Clojure", files = "%.clj$|%.cljs$|%.cljc$|%.clc$|%.edn$" },
+  { path = "018_clojure.clj", name = "Clojure", files = "%.clj$|%.cljs$|%.cljc$|%.edn$|%.bb$" },
   { path = "019_cmake.cmake", name = "CMake", files = "%.cmake$|%.cmake%.in$|/CMakeLists%.txt$|^CMakeLists%.txt$|/CMakeLists%.txt%.in$|^CMakeLists%.txt%.in$" },
   { path = "020_c.cpp", name = "C++", files = "%.h$|%.inl$|%.cpp$|%.cc$|%.C$|%.cxx$|%.c++$|%.hh$|%.H$|%.hxx$|%.hpp$|%.h++$|%.cu$|%.ino$" },
   { path = "021_c.cs", name = "C#", files = "%.cs$" },
@@ -125,4 +125,5 @@ return {
   { path = "122_zig.zig", name = "Zig", files = "%.zig$" },
   { path = "123_json.json", name = "JSON", files = "%.json$|%.cjson$|%.jsonc$|%.ipynb$" },
   { path = "124_erlang.erl", name = "Erlang", files = "%.erl$|%.hrl$|%.escript$|^escript$|/escript$" },
+  { path = "125_demo.Dockerfile", name = "Dockerfile", files = "/[Dd]ockerfile$|/Dockerfile%.[%w_%.%-]+$|%.[Dd]ockerfile$|/Containerfile$|/Containerfile%.[%w_%.%-]+$" },
 }

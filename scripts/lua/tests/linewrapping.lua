@@ -362,6 +362,7 @@ test.describe("linewrapping", function()
     local view = make_view("  abcdefghij")
     local font = view:get_font()
     LineWrapping.reconstruct_breaks(view, font, font:get_width("  abc"))
+    view.indentguide_mode = "classic"
     view.indentguide_indents[1] = 2
 
     local expected_height = (view:offset_from_position(2, 1) - view:offset_from_position(1, 1))
