@@ -147,6 +147,7 @@ typedef struct {
   int poly_instance_count;
   SDL_PixelFormat texture_pixel_format;
   int texture_w, texture_h;
+  bool window_target;
   bool needs_full_upload;
   RenRect dirty_rects[GPU_DIRTY_UPLOAD_FULL_THRESHOLD];
   int dirty_count;
@@ -790,6 +791,16 @@ static void gpu_ensure_bridge_texture(SDL_GPUDevice *device, GpuFrameBridge *fra
   gpu_mark_bridge_full_upload(frame);
 }
 
+static Uint32 gpu_grow_upload_size(Uint32 current, Uint32 required, Uint32 minimum) {
+  Uint32 size = current > minimum ? current : minimum;
+  while (size < required) {
+    if (size > SDL_MAX_UINT32 / 2)
+      return required;
+    size *= 2;
+  }
+  return size;
+}
+
 static void gpu_ensure_bridge_transfer_buffer(SDL_GPUDevice *device, GpuFrameBridge *frame, Uint32 size) {
   if (frame->transfer && frame->transfer_size >= size)
     return;
@@ -847,6 +858,11 @@ static void gpu_ensure_bridge_text_buffers(SDL_GPUDevice *device, GpuFrameBridge
   if (frame->text_vertex_buffer && frame->text_transfer &&
       frame->text_vertex_buffer_size >= size && frame->text_transfer_size >= size)
     return;
+
+  /* Replacing a buffer also discards SDL's cycled backings. Leave room for
+     denser rows while scrolling without reserving 64 KiB on every canvas. */
+  if (frame->window_target)
+    size = gpu_grow_upload_size(frame->text_transfer_size, size, 64 * 1024);
 
   if (frame->text_vertex_buffer)
     SDL_ReleaseGPUBuffer(device, frame->text_vertex_buffer);
@@ -916,6 +932,8 @@ static void gpu_ensure_window_rect_buffers(GpuWindowData *data, Uint32 size) {
       data->rect_vertex_buffer_size >= size && data->rect_transfer_size >= size)
     return;
 
+  size = gpu_grow_upload_size(data->rect_transfer_size, size, 4 * 1024);
+
   if (data->rect_vertex_buffer)
     SDL_ReleaseGPUBuffer(data->device, data->rect_vertex_buffer);
   if (data->rect_transfer)
@@ -961,16 +979,6 @@ static Uint32 gpu_upload_row_stride(Uint32 row_size) {
 #else
   return gpu_align_u32(row_size, GPU_TEXTURE_ROW_ALIGNMENT);
 #endif
-}
-
-static Uint32 gpu_grow_upload_size(Uint32 current, Uint32 required, Uint32 minimum) {
-  Uint32 size = current > minimum ? current : minimum;
-  while (size < required) {
-    if (size > SDL_MAX_UINT32 / 2)
-      return required;
-    size *= 2;
-  }
-  return size;
 }
 
 static bool gpu_batch_material_equal(GpuBatchMaterial a, GpuBatchMaterial b) {
@@ -4812,6 +4820,7 @@ static bool gpu_init_window(RenWindow *ren) {
   /* Default to vsync (tear-free); the Lua side calls set_vsync() to match
      config.auto_fps (off => IMMEDIATE for max frames to screen). */
   gpu_apply_present_mode(data, ren, true);
+  data->frame.window_target = true;
   gpu_create_surface(ren);
   return true;
 }
