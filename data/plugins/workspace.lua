@@ -20,6 +20,7 @@ local started = false
 config.plugins.workspace = common.merge({
   autosave = false,
   autosave_interval = 10,
+  save_untitled_on_quit = true,
   config_spec = {
     name = "Workspace",
     {
@@ -33,6 +34,11 @@ config.plugins.workspace = common.merge({
       default = 10, min = 1, step = 1,
       description = "Seconds between temporary workspace saves.",
       on_apply = function() if reschedule then reschedule() end end
+    },
+    {
+      label = "Save Untitled Documents on Quit", path = "save_untitled_on_quit", type = "toggle",
+      default = true,
+      description = "Quit without asking if only untitled documents have changes and the workspace saves them all."
     }
   }
 }, config.plugins.workspace)
@@ -348,8 +354,9 @@ end
 
 ---Serializes a layout subtree, including splits, restorable tabs, and active tabs.
 ---@param node core.node
+---@param missing? table Dirty documents still missing from the session.
 ---@return table state
-local function save_node(node, metadata)
+local function save_node(node, metadata, missing)
   local res = {}
   res.type = node.type
   if node.type == "leaf" then
@@ -358,6 +365,11 @@ local function save_node(node, metadata)
       local t = save_view(view, metadata)
       if t then
         table.insert(res.views, t)
+        if missing and t.module == "core.docview" and not t.state.filename
+          and t.unsaved and type(t.unsaved.text) == "string"
+        then
+          missing[view.doc] = nil
+        end
         if node.active_view == view then
           res.active_view = #res.views
         end
@@ -365,8 +377,8 @@ local function save_node(node, metadata)
     end
   else
     res.divider = node.divider
-    res.a = save_node(node.a, metadata)
-    res.b = save_node(node.b, metadata)
+    res.a = save_node(node.a, metadata, missing)
+    res.b = save_node(node.b, metadata, missing)
   end
   return res
 end
@@ -439,24 +451,24 @@ local function equal(a, b)
   return true
 end
 
-local function snapshot(metadata)
+local function snapshot(metadata, missing)
   local root = get_unlocked_root(core.root_view.root_node)
   if root then
     return {
-      path = core.root_project().path, documents = save_node(root, metadata),
+      path = core.root_project().path, documents = save_node(root, metadata, missing),
       directories = save_directories(), visited_files = { table.unpack(core.visited_files) }
     }
   end
 end
 
 ---Save to the active session, or save under a new name and activate it.
-local function save_workspace(name)
+local function save_workspace(name, missing)
   if pending_project then return end
   local module = session_module()
   local key = name == nil and active_session_key() or named_session_key(name)
   if not key then core.error("Invalid session name or name is too long"); return end
-  local value = snapshot()
-  if not value then return end
+  local value = snapshot(false, missing)
+  if not value or (missing and next(missing)) then return end
   value.name, value.saved_at = key ~= "main" and session_name(key) or nil, os.time()
   if key == "main" then value.active_session = "main" end
   if storage.save(module, key, value) then
@@ -465,6 +477,19 @@ local function save_workspace(name)
     storage.clear(module, "recovery")
     return key
   end
+end
+
+local function save_untitled_on_quit()
+  local missing = {}
+  for _, doc in ipairs(core.docs) do
+    if doc:is_dirty() then
+      if doc.filename or doc.abs_filename then return false end
+      missing[doc] = true
+    end
+  end
+  if not next(missing) or not save_workspace(nil, missing) then return false end
+  -- A stale recovery snapshot takes precedence over the active session at startup.
+  return not system.get_file_info(session_path(session_module(), "recovery"))
 end
 
 local function save_temporary()
@@ -730,9 +755,22 @@ function core.run(...)
     core.try(load_workspace)
     return project
   end
-  local exit = core.exit
+  -- Both quit and restart call core.exit. Keep the restart prompt unchanged.
+  local quit, exit = core.quit, core.exit
+  local quitting = false
+  function core.quit(...)
+    quitting = true
+    quit(...)
+    quitting = false
+  end
+
   function core.exit(quit_fn, force)
-    if force then core.try(save_workspace) end
+    if force then
+      core.try(save_workspace)
+    elseif quitting and config.plugins.workspace.save_untitled_on_quit then
+      local ok, saved = core.try(save_untitled_on_quit)
+      if ok and saved then force = true end
+    end
     exit(quit_fn, force)
   end
 
