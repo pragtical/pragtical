@@ -57,6 +57,23 @@ test.describe("Toggle rendering", function()
     config.fps, core.fps = context.fps, context.core_fps
   end)
 
+  test.it("keeps the same spacing when adding and clearing a caption", function(context)
+    local toggle = context.toggle
+    local width, height, x = toggle:get_width(), toggle:get_height(), toggle.toggle_x
+    test.equal(x, style.padding.x / 2)
+    test.equal(#toggle.childs, 0)
+    toggle:set_label("Enabled")
+    context.root:update()
+    test.equal(toggle.toggle_x, x + style.font:get_width("Enabled"))
+    test.equal(toggle:get_height(), height)
+    toggle:set_label("")
+    context.root:update()
+    test.equal(#toggle.childs, 0)
+    test.equal(toggle:get_width(), width)
+    test.equal(toggle:get_height(), height)
+    test.equal(toggle.toggle_x, x)
+  end)
+
   for _, light in ipairs { false, true } do
     test.it("preserves the parent highlight in a " .. (light and "light" or "dark")
       .. " theme", function(context)
