@@ -133,9 +133,17 @@ function View:new()
   self.scroll = { x = 0, y = 0, to = { x = 0, y = 0 } }
   self.cursor = "arrow"
   self.scrollable = false
-  self.v_scrollbar = Scrollbar({direction = "v", alignment = "e"})
-  self.h_scrollbar = Scrollbar({direction = "h", alignment = "e"})
+  self.v_scrollbar = self:create_scrollbar("v")
+  self.h_scrollbar = self:create_scrollbar("h")
   self.current_scale = SCALE
+end
+
+
+---Override to provide a custom scrollbar during view construction.
+---@param direction "v"|"h"
+---@return core.scrollbar
+function View:create_scrollbar(direction)
+  return Scrollbar { direction = direction }
 end
 
 

@@ -462,6 +462,22 @@ test.describe("widget mouse events", function()
     end)
   end
 
+  test.test("unused scrollbars have independent geometry and hover state", function(context)
+    local root = root_widget(context)
+    local first, second = child_widget(root), child_widget(root)
+    first.v_scrollbar:set_size(20, 30, 100, 60, 300)
+    first.v_scrollbar.hovering.thumb = true
+    for _, bar in ipairs { first.h_scrollbar, second.v_scrollbar } do
+      test.equal(bar.rect.x, 0)
+      test.equal(bar.normal_rect.scrollable, 0)
+      test.equal(bar.hovering.thumb, false)
+    end
+    second.scrollable = true
+    root:update()
+    test.equal(second.v_scrollbar.rect.x, second.position.x)
+    test.equal(first.v_scrollbar.rect.x, 20)
+  end)
+
   test.test("scrollbar dragging captures motion and ends outside the widget", function(context)
     local root = root_widget(context)
     local list = child_widget(root)

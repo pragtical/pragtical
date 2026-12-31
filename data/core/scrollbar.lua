@@ -58,39 +58,37 @@ local Object = require "core.object"
 ---@field contracted_margin number? Override for style.contracted_scrollbar_margin
 ---@field expanded_margin number? Override for style.expanded_scrollbar_margin
 local Scrollbar = Object:extend()
+Scrollbar.percent = 0
+Scrollbar.dragging = false
+Scrollbar.drag_start_offset = 0
+Scrollbar.expand_percent = 0
 
 function Scrollbar:__tostring() return "Scrollbar" end
+
+-- Most widgets never scroll. Keep their state tables independent, but
+-- allocate space for the fields only when a scrollbar starts using them.
+local rect = { __index = { x = 0, y = 0, w = 0, h = 0, scrollable = 0 } }
+local normal_rect = { __index = {
+  across = 0, along = 0, across_size = 0, along_size = 0, scrollable = 0
+} }
+local hovering = { __index = { track = false, thumb = false } }
+local size_options = {
+  "contracted_size", "expanded_size", "minimum_thumb_size",
+  "contracted_margin", "expanded_margin"
+}
 
 ---Constructor - initializes a scrollbar with specified orientation and style.
 ---@param options core.scrollbar.options Configuration options
 function Scrollbar:new(options)
-  ---Position information of the owner
-  self.rect = {
-    x = 0, y = 0, w = 0, h = 0,
-    ---Scrollable size
-    scrollable = 0
-  }
-  self.normal_rect = {
-    across = 0,
-    along = 0,
-    across_size = 0,
-    along_size = 0,
-    scrollable = 0
-  }
-  self.percent = 0
-  self.dragging = false
-  self.drag_start_offset = 0
-  self.hovering = { track = false, thumb = false }
+  self.rect = setmetatable({}, rect)
+  self.normal_rect = setmetatable({}, normal_rect)
+  self.hovering = setmetatable({}, hovering)
   self.direction = options.direction or "v"
   self.alignment = options.alignment or "e"
-  self.expand_percent = 0
-  self.force_status = options.force_status
   self:set_forced_status(options.force_status)
-  self.contracted_size = options.contracted_size
-  self.expanded_size = options.expanded_size
-  self.minimum_thumb_size = options.minimum_thumb_size
-  self.contracted_margin = options.contracted_margin
-  self.expanded_margin = options.expanded_margin
+  for _, key in ipairs(size_options) do
+    if options[key] ~= nil then self[key] = options[key] end
+  end
 end
 
 
