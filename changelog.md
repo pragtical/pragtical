@@ -1,5 +1,148 @@
 # Changes Log
 
+## [3.17.0] - 2026-12-31
+
+### New Features
+
+* Add a SQLite-backed db API for plugins and worker threads
+  ([#773](https://github.com/pragtical/pragtical/pull/773))
+
+* Add floating notifications with recent-message browsing and configurable
+  status bar item placement, ordering and visibility
+  ([#777](https://github.com/pragtical/pragtical/pull/777))
+
+* Expose settings.get, settings.set and settings.reset for persistent preferences
+  and custom flags without requiring a settings panel
+  ([#774](https://github.com/pragtical/pragtical/pull/774))
+
+* Add scrollbar markers for carets, selections, diff changes and plugin annotations
+  ([#765](https://github.com/pragtical/pragtical/pull/765))
+
+* Add horizontal document scrollbars with finite extents and aligned diff panes
+  ([#783](https://github.com/pragtical/pragtical/pull/783))
+
+* Support paged Markdown previews, prepending content and restoring scroll anchors
+  without moving the reader
+  ([#778](https://github.com/pragtical/pragtical/pull/778))
+
+* Save untitled edits in Workspace on quit without prompting when they are the
+  only changed documents and the session snapshot is safely saved
+  ([#785](https://github.com/pragtical/pragtical/pull/785))
+
+### Enhancements
+
+* JIT-compile UTF-8 Lua patterns with SLJIT and a portable fallback, add
+  compiled-pattern and byte-offset APIs, and improve JavaScript highlighting
+  and incremental wrapping
+  ([#771](https://github.com/pragtical/pragtical/pull/771))
+
+* Speed up ASCII tokenization and make highlighting yield to pending input
+  ([#768](https://github.com/pragtical/pragtical/pull/768))
+
+* Improve Select All Occurrences performance with large numbers of matches
+  ([#766](https://github.com/pragtical/pragtical/pull/766))
+
+* Speed up typing and replacement with many cursors
+  ([#767](https://github.com/pragtical/pragtical/pull/767))
+
+* Reduce typing latency with code folding enabled
+  ([#769](https://github.com/pragtical/pragtical/pull/769))
+
+* Keep live searches responsive in large files and accelerate case-insensitive
+  ASCII matching
+  ([#770](https://github.com/pragtical/pragtical/pull/770))
+
+* Improve caret movement, selection, editing and rendering on very long lines
+  ([#781](https://github.com/pragtical/pragtical/pull/781))
+
+* Optimize Surface drawing and render-cache replay, batch GPU polygon spans,
+  and scale canvases on the GPU without CPU readback
+  ([#752](https://github.com/pragtical/pragtical/pull/752))
+
+* Reuse SDL GPU text and rectangle buffers to reduce scrolling stutter
+  ([#789](https://github.com/pragtical/pragtical/pull/789))
+
+* Share threaded project scans between Find File and Project Search, with optional
+  file-list caching and fresh scans for project searches
+  ([#776](https://github.com/pragtical/pragtical/pull/776))
+
+* Defer Settings UI construction until first use while applying saved preferences
+  during startup
+  ([#787](https://github.com/pragtical/pragtical/pull/787))
+
+* Reduce scrollbar allocations in views and widgets and avoid empty toggle labels
+  ([#790](https://github.com/pragtical/pragtical/pull/790))
+
+* Enable keyboard navigation through Settings controls and reset actions
+  ([#760](https://github.com/pragtical/pragtical/pull/760))
+
+* Select recalled Go To Line input so typing replaces the previous line number
+  ([#742](https://github.com/pragtical/pragtical/pull/742))
+
+* Use a 256px window icon for HiDPI displays and portable macOS builds
+  ([#745](https://github.com/pragtical/pragtical/pull/745))
+
+### Fixes
+
+* Preserve the viewport while changing interface or code scale
+  ([#741](https://github.com/pragtical/pragtical/pull/741))
+
+* Preserve shared keybinding priorities when editing or resetting Settings
+  ([#748](https://github.com/pragtical/pragtical/pull/748))
+
+* Correct macOS modifier recording and Control-to-Command shortcut translation
+  ([#744](https://github.com/pragtical/pragtical/pull/744),
+  [#746](https://github.com/pragtical/pragtical/pull/746))
+
+* Fix truncated process read-all results and final lines without newlines on LuaJIT
+  ([#749](https://github.com/pragtical/pragtical/pull/749))
+
+* Fix Markdown table wrapping, column layout, strikethrough headers and selection
+  ([#753](https://github.com/pragtical/pragtical/pull/753))
+
+* Copy selected text from floating Markdown views without activating the document
+  ([#759](https://github.com/pragtical/pragtical/pull/759))
+
+* Preserve Markdown backslashes that do not escape punctuation
+  ([#762](https://github.com/pragtical/pragtical/pull/762))
+
+* Clip TreeList contents correctly while scrolling
+  ([#772](https://github.com/pragtical/pragtical/pull/772))
+
+* Make following directory symlinks optional and delete links without removing
+  their targets, including when deleting a parent directory
+  ([#775](https://github.com/pragtical/pragtical/pull/775))
+
+* Recover interrupted startup transactions on Windows using explicit recovery
+  handlers and Plugin Manager v2.0.1
+  ([#779](https://github.com/pragtical/pragtical/pull/779))
+
+* Fix SDL GPU initialization, Metal shader entry points and texture uploads on macOS
+  ([#780](https://github.com/pragtical/pragtical/pull/780))
+
+* Resolve absolute and Windows drive-relative file arguments correctly and fix
+  parent paths in Save As and startup
+  ([#782](https://github.com/pragtical/pragtical/pull/782),
+  [#784](https://github.com/pragtical/pragtical/pull/784))
+
+* Fix recording mouse-wheel shortcuts in the keybinding dialog
+  ([#788](https://github.com/pragtical/pragtical/pull/788))
+
+### Build System
+
+* Cross-compile Intel and Apple Silicon macOS packages on Linux using OSXCross
+  ([#761](https://github.com/pragtical/pragtical/pull/761))
+
+* Run Intel macOS PR tests on Linux using PureDarwin and pdlinux
+  ([#764](https://github.com/pragtical/pragtical/pull/764))
+
+* Update SDL to v3.4.22 and zlib to v1.4, removing the superseded Wayland
+  clipboard patch
+  ([#791](https://github.com/pragtical/pragtical/pull/791))
+
+* Refresh bundled plugins, color schemes and language tokenizer fixtures
+  ([#791](https://github.com/pragtical/pragtical/pull/791))
+
 ## [3.16.0] - 2026-11-24
 
 ### New Features
@@ -4067,6 +4210,7 @@ A new global variable `USERDIR` is exposed to point to the user's directory.
 
 - subpixel font rendering with gamma correction
 
+[3.17.0]: https://github.com/pragtical/pragtical/releases/tag/v3.17.0
 [3.16.0]: https://github.com/pragtical/pragtical/releases/tag/v3.16.0
 [3.15.0]: https://github.com/pragtical/pragtical/releases/tag/v3.15.0
 [3.14.0]: https://github.com/pragtical/pragtical/releases/tag/v3.14.0
