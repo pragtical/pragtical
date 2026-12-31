@@ -3,7 +3,7 @@ local common = require "core.common"
 local Object = require "core.object"
 
 -- Load an isolated IPC session without starting its monitor or writing files.
-local function session(token, directory_mode)
+local function session(token, directory_mode, settings)
   local state = {token = token, env = {}, events = {}, requests = {}}
   local core = {
     window = {}, docs = {}, projects = {}, init_working_dir = "/project",
@@ -23,7 +23,8 @@ local function session(token, directory_mode)
       return assert(({
         ["core"] = core, ["core.cli"] = cli, ["core.common"] = common,
         ["core.object"] = Object, ["core.command"] = {}, ["core.rootview"] = {},
-        ["core.config"] = {plugins = {settings = false, ipc = {dirs_instance = directory_mode}}}
+        ["plugins.settings"] = settings,
+        ["core.config"] = {plugins = {settings = settings or false, ipc = {dirs_instance = directory_mode}}}
       })[name], name)
     end,
     io = {open = function() return {write = function() end, close = function() end} end},
@@ -72,6 +73,18 @@ local function session(token, directory_mode)
 end
 
 test.describe("IPC launch activation", function()
+  test.test("forwards files after settings are applied without opening the UI", function()
+    local settings = {initialized = false}
+    local _, cli, system, state = session(nil, "new", settings)
+    cli.unhandled_arguments = {"/file"}
+    system.get_time()
+    test.equal(#state.requests, 0)
+    settings.initialized = true
+    system.get_time()
+    test.same(state.requests, {{"core.open_file", "/file"}})
+    test.ok(state.exited)
+  end)
+
   test.test("forwards the current launch environment with each request", function()
     for _, request in ipairs {
       {"/file", "new", "core.open_file"},

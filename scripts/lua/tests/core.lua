@@ -495,6 +495,41 @@ test.describe("core idle scheduling", function()
     test.equal(status, 0, "idle subprocess failed: " .. (c.child:read_stdout() or ""))
   end
 
+  test.test("startup and settings edits defer the main UI until first use", function(c)
+    run_child(c, [=[
+local core = require "core"
+local command = require "core.command"
+local settings = require "plugins.settings"
+core.add_thread(function()
+  local ok, err = xpcall(function()
+    assert(settings.initialized)
+    assert(not rawget(settings, "ui"))
+    assert(settings.set("line_limit", 123))
+    assert(config.line_limit == 123)
+    assert(settings.reset("line_limit"))
+    assert(not rawget(settings, "ui"))
+    local calls = 0
+    settings.add("General", {{
+      label = "Plugin option", type = "toggle", default = false,
+      get_value = function(value)
+        calls = calls + 1
+        assert(calls == 1 and settings.ui == nil)
+        return value
+      end
+    }})
+    assert(command.perform("ui:settings"))
+    local ui = settings.ui
+    assert(calls == 1 and ui == core.active_view and ui.core_sections)
+    assert(core.root_view:close_view(ui))
+    assert(command.perform("ui:settings"))
+    assert(core.active_view == ui)
+  end, debug.traceback)
+  if not ok then print(err) end
+  core.quit(true, ok and 0 or 1)
+end)
+]=])
+  end)
+
   test.test("idle deadlines do not renew the unfocused grace period", function(c)
     run_child(c, [=[
 local core = require "core"
