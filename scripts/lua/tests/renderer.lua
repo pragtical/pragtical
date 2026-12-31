@@ -72,6 +72,37 @@ test.describe("renderer fonts", function()
   end)
 end)
 
+test.describe("renderer batches", function()
+  test.test("preserves earlier draws when text and rectangle buffers grow mid-frame", function()
+    local window = renwindow.create("Growing batches", width, height)
+    local reference = renwindow.create("Small batches", width, height)
+    local font = new_font(9, "grayscale")
+    local line = string.rep("abcdefgh", 11)
+    local function markers(row)
+      for i = 0, 11 do
+        renderer.draw_rect(548 + i * 4, row * 12 + 3, 2, 6, foreground)
+      end
+    end
+    local function text(row)
+      renderer.draw_text(font, line, 2, row * 12, foreground)
+    end
+    -- Keep the first and last batches small. The middle batches exceed
+    -- the initial window capacities while earlier draws are still queued.
+    draw_window(window, function()
+      markers(0); text(0)
+      for row = 1, 18 do markers(row) end
+      for row = 1, 18 do text(row) end
+      markers(19); text(19)
+    end)
+    draw_window(reference, function()
+      for row = 0, 19 do
+        markers(row); text(row)
+      end
+    end)
+    test.ok(capture(window) == capture(reference), "batch growth changed rendered pixels")
+  end)
+end)
+
 test.describe("renderer glyph atlases", function()
   test.test("preserves new and cached glyphs across upload barriers", function()
     for _, antialiasing in ipairs {"grayscale", "subpixel"} do
