@@ -745,9 +745,11 @@ test.describe("codefold - virtual line mapping", function()
 
     local previous = config.plugins.indentguide.enabled
     local previous_highlight = config.plugins.indentguide.highlight
+    local previous_use_codefold = config.plugins.indentguide.use_codefold
     local previous_hide_tail = config.plugins.codefold.hide_tail_on_fold
     config.plugins.indentguide.enabled = true
     config.plugins.indentguide.highlight = false
+    config.plugins.indentguide.use_codefold = false
     config.plugins.codefold.hide_tail_on_fold = false
 
     local doc = Doc(nil, nil, true)
@@ -774,6 +776,7 @@ test.describe("codefold - virtual line mapping", function()
 
     config.plugins.indentguide.enabled = previous
     config.plugins.indentguide.highlight = previous_highlight
+    config.plugins.indentguide.use_codefold = previous_use_codefold
     config.plugins.codefold.hide_tail_on_fold = previous_hide_tail
   end)
 
@@ -784,8 +787,10 @@ test.describe("codefold - virtual line mapping", function()
 
     local previous = config.plugins.indentguide.enabled
     local previous_highlight = config.plugins.indentguide.highlight
+    local previous_use_codefold = config.plugins.indentguide.use_codefold
     config.plugins.indentguide.enabled = true
     config.plugins.indentguide.highlight = true
+    config.plugins.indentguide.use_codefold = false
 
     local doc = Doc(nil, nil, true)
     doc.lines = {}
@@ -829,6 +834,7 @@ test.describe("codefold - virtual line mapping", function()
 
     config.plugins.indentguide.enabled = previous
     config.plugins.indentguide.highlight = previous_highlight
+    config.plugins.indentguide.use_codefold = previous_use_codefold
   end)
 
   test.test("smooth caret visibility uses visible offsets", function()

@@ -1,5 +1,5 @@
 [wrap-git]
 url = https://github.com/pragtical/colors.git
-revision = 17b6205986534fa576b59a84bd854f03123e1fc2
+revision = b44c26c9006930992d35dd1d0f56ef95e8259879
 depth = 1
 patch_directory = colors

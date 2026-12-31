@@ -1,5 +1,5 @@
 [wrap-git]
 url = https://github.com/pragtical/plugins.git
-revision = 5c972eb4d59de5bee551cd9ad96e5b01abd69b0a
+revision = 0cf4fd9ecb49f81be57a411f6d061e8a6acf0ef0
 depth = 1
 patch_directory = plugins
