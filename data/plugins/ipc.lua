@@ -861,14 +861,12 @@ core.exit = function(quit_fn, force)
 end
 
 --------------------------------------------------------------------------------
--- Override system.get_time temporarily as first function called on core.run_step
--- to allow settings gui to properly load ipc config options as signal
--- core.open_file and core.change_directory.
+-- Wait for saved IPC options before forwarding files and directories.
 --------------------------------------------------------------------------------
 local system_get_time = system.get_time
 
 system.get_time = function()
-  if settings and not settings.ui then
+  if settings and not settings.initialized then
     return system_get_time()
   end
 

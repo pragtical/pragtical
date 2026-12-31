@@ -38,8 +38,11 @@ core.add_thread(function()
 end)
 
 ---@class plugins.settings
+---@field ui settings.ui Main view, constructed on first access after startup.
 local settings = {}
 
+---Saved plugin options and keybindings have been applied.
+settings.initialized = false
 settings.core = {}
 settings.plugins = {}
 settings.sections = {}
@@ -3244,10 +3247,11 @@ end
 ---@param value any
 ---@param source? plugins.settings.control
 function sync_controls(path, value, source)
-  if settings.ui then refresh_view(settings.ui, path, value, source) end
+  local ui = rawget(settings, "ui")
+  if ui then refresh_view(ui, path, value, source) end
   if not core.root_view then return end
   for _, view in ipairs(core.root_view.root_node:get_children()) do
-    if view ~= settings.ui then refresh_view(view, path, value, source) end
+    if view ~= ui then refresh_view(view, path, value, source) end
   end
 end
 
@@ -3461,8 +3465,7 @@ function core.run()
     return item
   end
 
-  ---@type settings.ui
-  settings.ui = Settings()
+  settings.initialized = true
 
   -- apply user chosen color theme
   if settings.config.theme and settings.config.theme ~= "default" then
@@ -3599,4 +3602,17 @@ function Widget:draw()
   return widget_draw(self)
 end
 
-return settings;
+-- A plugin's default or get_value callback can itself read settings.ui.
+-- Keep it nil until the entire view is ready, just as at startup.
+local building_ui = false
+return setmetatable(settings, {
+  __index = function(self, key)
+    if key ~= "ui" or not self.initialized or building_ui then return end
+    building_ui = true
+    local ok, ui = xpcall(Settings, debug.traceback)
+    building_ui = false
+    if not ok then error(ui, 0) end
+    self.ui = ui
+    return ui
+  end
+})
